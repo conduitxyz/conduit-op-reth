@@ -6,15 +6,13 @@ mod version;
 use clap::Parser;
 use commands::ConduitSubCommand;
 use conduit_op_reth_node::{
-    chainspec::{ConduitOpChainSpec, ConduitOpChainSpecParser},
-    evm::ConduitOpEvmConfig,
-    launcher,
-    node::ConduitOpNode,
+    chainspec::ConduitOpChainSpecParser, consensus::ConduitOpConsensus, evm::ConduitOpEvmConfig,
+    launcher, node::ConduitOpNode,
 };
 use reth_db::DatabaseEnv;
 use reth_ethereum_cli::Cli;
 use reth_node_builder::{NodeBuilder, WithLaunchContext};
-use reth_optimism_consensus::OpBeaconConsensus;
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_node::args::RollupArgs;
 use reth_rpc_server_types::DefaultRpcModuleValidator;
 use std::sync::Arc;
@@ -31,13 +29,6 @@ struct ConduitRollupArgs {
     /// Proxy the public Slipstream batch API to the configured sequencer.
     #[arg(long = "conduit.slipstream")]
     slipstream: bool,
-
-    /// Enforce the pool's tracked sender nonce over older validation snapshots.
-    ///
-    /// Disabled by default. A reorg can lower the canonical nonce, causing valid transactions
-    /// to be rejected until tracked sender state is refreshed. OP sequencers can also reorg.
-    #[arg(long = "txpool.enforce-tracked-nonce")]
-    enforce_tracked_nonce: bool,
 
     /// Forward historical RPC requests below this block, overriding genesis migrationBlock or
     /// Bedrock. The cutoff block itself is served locally; does not change the chain's
@@ -75,20 +66,19 @@ fn main() {
         ConduitSubCommand,
     >::parse()
     .run_with_components::<ConduitOpNode>(
-        |spec: Arc<ConduitOpChainSpec>| {
-            (ConduitOpEvmConfig::new(spec.clone()), Arc::new(OpBeaconConsensus::new(spec)))
+        |spec: Arc<OpChainSpec>| {
+            // The parser already validated the Conduit configuration these rebuild.
+            const VALIDATED: &str = "chain spec was validated when parsed";
+            (
+                ConduitOpEvmConfig::new(spec.clone()).expect(VALIDATED),
+                Arc::new(ConduitOpConsensus::new(spec).expect(VALIDATED)),
+            )
         },
-        |builder: WithLaunchContext<NodeBuilder<DatabaseEnv, ConduitOpChainSpec>>,
+        |builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
          args: ConduitRollupArgs| async move {
             info!(target: "reth::cli", "Launching conduit-op-reth node");
-            launcher::launch_node(
-                builder,
-                args.rollup,
-                args.slipstream,
-                args.historical_rpc_block,
-                args.enforce_tracked_nonce,
-            )
-            .await
+            launcher::launch_node(builder, args.rollup, args.slipstream, args.historical_rpc_block)
+                .await
         },
     ) {
         eprintln!("Error: {err:?}");
@@ -119,7 +109,8 @@ mod tests {
             else {
                 panic!("expected node command")
             };
-            assert_eq!(command.ext.enforce_tracked_nonce, enabled);
+            // reth owns the flag since op-v2.7.0-2; it reaches the pool config upstream.
+            assert_eq!(command.txpool.enforce_tracked_nonce, enabled);
         }
     }
 

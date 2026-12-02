@@ -2,8 +2,8 @@
 //! pending-state RPC overrides onto the Conduit OP-Reth node.
 
 // Keep this close to `reth_optimism_node::proof_history` from the pinned upstream op-reth tag.
-// Upstream's launcher is concrete over `OpChainSpec`/`OpNode`, so Conduit needs this local adapter
-// to preserve `ConduitOpChainSpec` and `ConduitOpNode` while reusing the same proof-history wiring.
+// Upstream's launcher is concrete over `OpNode`, so Conduit needs this local adapter to launch
+// `ConduitOpNode` while reusing the same proof-history wiring.
 
 use crate::{
     call_bundle::BoundedCallBundle,
@@ -21,6 +21,7 @@ use jsonrpsee::types::ErrorObject;
 use reth_db::DatabaseEnv;
 use reth_db_api::database_metrics::DatabaseMetrics;
 use reth_node_builder::{FullNodeComponents, NodeBuilder, WithLaunchContext, rpc::RpcContext};
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_exex::OpProofsExEx;
 use reth_optimism_node::args::RollupArgs;
 use reth_optimism_rpc::{
@@ -39,11 +40,10 @@ use tracing::{info, warn};
 /// Launches a Conduit OP-Reth node, optionally installing the proof-history ExEx and RPC
 /// overrides.
 pub async fn launch_node(
-    builder: WithLaunchContext<NodeBuilder<DatabaseEnv, ConduitOpChainSpec>>,
+    builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
     args: RollupArgs,
     slipstream_enabled: bool,
     historical_rpc_block: Option<u64>,
-    enforce_tracked_nonce: bool,
 ) -> eyre::Result<(), ErrReport> {
     validate_slipstream_config(&args, slipstream_enabled)?;
     let config = builder.config();
@@ -51,12 +51,14 @@ pub async fn launch_node(
         config.engine.num_state_masking_blocks() == 0,
         "--engine.num-state-masking-blocks must be 0 on op-reth: state masking is not supported"
     );
+    let conduit_chain = ConduitOpChainSpec::from_op_chain_spec(&config.chain)?;
     if let Some(max_initcode_size) =
-        config.chain.evm_limits_fork0.and_then(|limits| limits.max_initcode_size) &&
+        conduit_chain.evm_limits_fork0.and_then(|limits| limits.max_initcode_size) &&
         max_initcode_size >= config.txpool.max_tx_input_bytes
     {
         let max_tx_input_bytes = config.txpool.max_tx_input_bytes;
-        let activation = config.chain.conduit_op_fork_activation(ConduitOpHardfork::EvmLimitsFork0);
+        let activation =
+            conduit_chain.conduit_op_fork_activation(ConduitOpHardfork::EvmLimitsFork0);
         warn!(
             target: "reth::cli",
             max_initcode_size,
@@ -70,7 +72,6 @@ pub async fn launch_node(
         let flashblocks_enabled = args.flashblocks_url.is_some();
         let mut node = ConduitOpNode::new(args);
         node.historical_rpc_block = historical_rpc_block;
-        node.enforce_tracked_nonce = enforce_tracked_nonce;
         let handle = builder
             .node(node)
             .extend_rpc_modules(move |mut ctx| {
@@ -105,25 +106,16 @@ pub async fn launch_node(
             path.display()
         );
     }
-    launch_with_proof_history(
-        builder,
-        args,
-        mdbx,
-        slipstream_enabled,
-        historical_rpc_block,
-        enforce_tracked_nonce,
-    )
-    .await
+    launch_with_proof_history(builder, args, mdbx, slipstream_enabled, historical_rpc_block).await
 }
 
 /// Installs the ExEx, RPC overrides, and metrics hook for proof history, then launches the node.
 async fn launch_with_proof_history<S>(
-    builder: WithLaunchContext<NodeBuilder<DatabaseEnv, ConduitOpChainSpec>>,
+    builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
     args: RollupArgs,
     mdbx: Arc<S>,
     slipstream_enabled: bool,
     historical_rpc_block: Option<u64>,
-    enforce_tracked_nonce: bool,
 ) -> eyre::Result<(), ErrReport>
 where
     S: OpProofsStore + DatabaseMetrics + Send + Sync + 'static,
@@ -137,7 +129,6 @@ where
     let flashblocks_enabled = args.flashblocks_url.is_some();
     let mut node = ConduitOpNode::new(args);
     node.historical_rpc_block = historical_rpc_block;
-    node.enforce_tracked_nonce = enforce_tracked_nonce;
 
     let handle = builder
         .node(node)

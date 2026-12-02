@@ -12,7 +12,6 @@ use jsonrpsee::core::{RpcResult, async_trait};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{ConfigureEvm, Evm};
 use reth_provider::BlockReaderIdExt;
-use reth_revm::cancelled::CancelOnDrop;
 use reth_rpc_eth_api::{
     EthCallBundleApiServer, FromEthApiError, FromEvmError,
     helpers::{Call, EthTransactions, LoadPendingBlock},
@@ -21,6 +20,7 @@ use reth_rpc_eth_types::{
     EthApiError, PendingBlockEnv, PendingBlockEnvOrigin, RpcInvalidTransactionError,
     utils::recover_raw_transaction,
 };
+use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{
     EthBlobTransactionSidecar, EthPoolTransaction, PoolPooledTx, PoolTransaction, TransactionPool,
 };

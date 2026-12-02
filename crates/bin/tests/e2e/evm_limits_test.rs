@@ -8,14 +8,19 @@ use alloy_primitives::{Bytes, TxKind, U256, address};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolConstructor};
-use conduit_op_reth_node::hardforks::ConduitOpHardforks;
+use conduit_op_reth_node::{chainspec::ConduitOpChainSpec, hardforks::ConduitOpHardforks};
 use reth_chainspec::EthChainSpec;
 use reth_e2e_test_utils::transaction::TransactionTestContext;
-use reth_optimism_chainspec::OpHardforks;
+use reth_optimism_chainspec::{OpChainSpec, OpHardforks};
 use reth_provider::StateProviderFactory;
 use reth_rpc_eth_api::helpers::EthTransactions;
 use reth_storage_api::{AccountReader, StateProvider};
 use revm::primitives::{eip170::MAX_CODE_SIZE, eip3860::MAX_INITCODE_SIZE};
+
+/// The Conduit configuration the node rebuilds from its chain spec.
+fn conduit_spec(chain_spec: &OpChainSpec) -> ConduitOpChainSpec {
+    ConduitOpChainSpec::from_op_chain_spec(chain_spec).unwrap()
+}
 
 const TX_GAS_LIMIT: u64 = 500_000_000;
 const BLOCK_GAS_LIMIT: u64 = 1_000_000_000;
@@ -150,7 +155,9 @@ async fn test_500m_gas_transaction_across_evm_limits_fork() -> eyre::Result<()> 
     let pre_karst_payload = advance!(ctx);
     let pre_karst_timestamp = pre_karst_payload.block().timestamp();
     assert!(!chain_spec.is_karst_active_at_timestamp(pre_karst_timestamp));
-    assert!(!chain_spec.is_evm_limits_fork0_active_at_timestamp(pre_karst_timestamp));
+    assert!(
+        !conduit_spec(&chain_spec).is_evm_limits_fork0_active_at_timestamp(pre_karst_timestamp)
+    );
     let pre_karst_tx = pre_karst_payload
         .block()
         .body()
@@ -179,7 +186,7 @@ async fn test_500m_gas_transaction_across_evm_limits_fork() -> eyre::Result<()> 
     let karst_payload = advance!(ctx);
     let karst_timestamp = karst_payload.block().timestamp();
     assert!(chain_spec.is_karst_active_at_timestamp(karst_timestamp));
-    assert!(!chain_spec.is_evm_limits_fork0_active_at_timestamp(karst_timestamp));
+    assert!(!conduit_spec(&chain_spec).is_evm_limits_fork0_active_at_timestamp(karst_timestamp));
     let err = ctx.rpc.inject_tx(post_karst_raw.clone()).await.unwrap_err();
     assert!(
         err.to_string().contains("gas limit too high"),
@@ -190,7 +197,9 @@ async fn test_500m_gas_transaction_across_evm_limits_fork() -> eyre::Result<()> 
     let custom_fork_payload = advance!(ctx);
     let custom_fork_timestamp = custom_fork_payload.block().timestamp();
     assert!(chain_spec.is_karst_active_at_timestamp(custom_fork_timestamp));
-    assert!(chain_spec.is_evm_limits_fork0_active_at_timestamp(custom_fork_timestamp));
+    assert!(
+        conduit_spec(&chain_spec).is_evm_limits_fork0_active_at_timestamp(custom_fork_timestamp)
+    );
     let post_fork_hash = ctx.rpc.inject_tx(post_karst_raw).await?;
 
     // Block 5 proves the payload builder and REVM accept and execute it again.
@@ -248,7 +257,9 @@ async fn test_500m_tx_gas_cap_override_persists_through_karst() -> eyre::Result<
     // Block 1 activates the custom fork and initializes the txpool's tracked block gas limit.
     let custom_fork_payload = advance!(ctx);
     let custom_fork_timestamp = custom_fork_payload.block().timestamp();
-    assert!(chain_spec.is_evm_limits_fork0_active_at_timestamp(custom_fork_timestamp));
+    assert!(
+        conduit_spec(&chain_spec).is_evm_limits_fork0_active_at_timestamp(custom_fork_timestamp)
+    );
     assert!(!chain_spec.is_karst_active_at_timestamp(custom_fork_timestamp));
 
     // Block 2 proves the custom fork allows the 500M-gas transaction before Karst.
@@ -260,7 +271,7 @@ async fn test_500m_tx_gas_cap_override_persists_through_karst() -> eyre::Result<
     let pre_karst_hash = ctx.rpc.inject_tx(Bytes::from(pre_karst.encoded_2718())).await?;
     let pre_karst_payload = advance!(ctx);
     let pre_karst_timestamp = pre_karst_payload.block().timestamp();
-    assert!(chain_spec.is_evm_limits_fork0_active_at_timestamp(pre_karst_timestamp));
+    assert!(conduit_spec(&chain_spec).is_evm_limits_fork0_active_at_timestamp(pre_karst_timestamp));
     assert!(!chain_spec.is_karst_active_at_timestamp(pre_karst_timestamp));
     let pre_karst_tx = pre_karst_payload
         .block()
@@ -287,7 +298,7 @@ async fn test_500m_tx_gas_cap_override_persists_through_karst() -> eyre::Result<
     // changes the underlying EVM spec.
     let karst_payload = advance!(ctx);
     let karst_timestamp = karst_payload.block().timestamp();
-    assert!(chain_spec.is_evm_limits_fork0_active_at_timestamp(karst_timestamp));
+    assert!(conduit_spec(&chain_spec).is_evm_limits_fork0_active_at_timestamp(karst_timestamp));
     assert!(chain_spec.is_karst_active_at_timestamp(karst_timestamp));
 
     let tx = TransactionTestContext::sign_tx(
@@ -381,7 +392,9 @@ async fn test_oversized_initcode_and_contract_after_evm_limits_fork() -> eyre::R
     // Block 1 activates EvmLimitsFork0. The same transaction must now pass txpool validation.
     let activation_payload = advance!(ctx);
     let activation_timestamp = activation_payload.block().timestamp();
-    assert!(chain_spec.is_evm_limits_fork0_active_at_timestamp(activation_timestamp));
+    assert!(
+        conduit_spec(&chain_spec).is_evm_limits_fork0_active_at_timestamp(activation_timestamp)
+    );
     assert!(!chain_spec.is_karst_active_at_timestamp(activation_timestamp));
     let deployment_hash = ctx.rpc.inject_tx(raw_deployment).await?;
 

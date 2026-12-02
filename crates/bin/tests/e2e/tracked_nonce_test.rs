@@ -32,13 +32,14 @@ async fn tracked_nonce_opt_in_reaches_pool_and_changes_admission() -> eyre::Resu
         let chain_id = chain.chain_id();
         let tasks = Runtime::test();
         let mut node = ConduitOpNode::default();
-        node.enforce_tracked_nonce = enforce;
         node.args.enable_tx_conditional = true;
-        let handle = NodeBuilder::new(test_node_config(chain))
+        let mut config = test_node_config(chain);
+        config.txpool.enforce_tracked_nonce = enforce;
+        let handle = NodeBuilder::new(config)
             .testing_node(tasks.clone())
             .with_types::<ConduitOpNode>()
             .with_components(node.components_builder().map_pool(|mut builder| {
-                builder.inner.pool_config_overrides.max_account_slots = Some(23);
+                builder.pool_config_overrides.max_account_slots = Some(23);
                 builder
             }))
             .with_add_ons(node.add_ons())

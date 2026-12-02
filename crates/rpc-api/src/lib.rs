@@ -4,6 +4,10 @@
 //! The G3 builder owns mailbox execution, while OP-Reth replicas use the same
 //! contract to proxy public batch requests to the active builder.
 
+// jsonrpsee marks the boxed futures of its generated methods `#[must_use]`, which clippy 1.99
+// flags. Upstream op-reth allows this lint workspace-wide.
+#![allow(clippy::double_must_use)]
+
 use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, B256, Bytes};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};

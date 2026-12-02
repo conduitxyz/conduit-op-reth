@@ -22,11 +22,13 @@ use alloy_op_evm::{
 };
 use op_alloy_consensus::{EIP1559ParamError, SDMGasEntry};
 use op_revm::OpSpecId;
+use reth_chainspec::EthChainSpec;
 use reth_evm::{
     ConfigureEngineEvm, ConfigureEvm, EvmEnv, EvmEnvFor, ExecutableTxIterator, ExecutionCtxFor,
     execute::{BasicBlockBuilder, BlockBuilder},
 };
 use reth_node_builder::{BuilderContext, NodeTypes, components::ExecutorBuilder};
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_evm::{
     ConfigurePostExecEvm, OpBlockAssembler, OpBlockExecutorFactory, OpEvmConfig,
     OpNextBlockEnvAttributes, OpRethReceiptBuilder, OpTx, PostExecMode,
@@ -43,7 +45,7 @@ use revm::{
 use std::sync::Arc;
 
 type InnerBlockExecutorFactory =
-    OpBlockExecutorFactory<OpRethReceiptBuilder, Arc<ConduitOpChainSpec>, OpEvmFactory<OpTx>>;
+    OpBlockExecutorFactory<OpRethReceiptBuilder, Arc<OpChainSpec>, OpEvmFactory<OpTx>>;
 
 /// Custom block executor wrapping [`OpBlockExecutor`].
 ///
@@ -166,7 +168,7 @@ impl BlockExecutorFactory for ConduitOpEvmConfig {
         ConduitOpBlockExecutor<
             <Self::EvmFactory as EvmFactory>::Evm<DB, I>,
             &'a OpRethReceiptBuilder,
-            &'a Arc<ConduitOpChainSpec>,
+            &'a Arc<OpChainSpec>,
         >;
 
     fn evm_factory(&self) -> &Self::EvmFactory {
@@ -194,15 +196,22 @@ impl BlockExecutorFactory for ConduitOpEvmConfig {
 /// for custom state transitions.
 #[derive(Debug, Clone)]
 pub struct ConduitOpEvmConfig {
-    inner: OpEvmConfig<ConduitOpChainSpec, OpPrimitives>,
+    inner: OpEvmConfig,
+    /// The Conduit configuration of the inner config's chain spec.
     chain_spec: Arc<ConduitOpChainSpec>,
 }
 
 impl ConduitOpEvmConfig {
-    /// Creates a new [`ConduitOpEvmConfig`].
-    pub fn new(chain_spec: Arc<ConduitOpChainSpec>) -> Self {
-        let inner = OpEvmConfig::new(chain_spec.clone(), OpRethReceiptBuilder::default());
-        Self { inner, chain_spec }
+    /// Creates a new [`ConduitOpEvmConfig`] for a spec returned by
+    /// [`ConduitOpChainSpecParser`](crate::chainspec::ConduitOpChainSpecParser).
+    pub fn new(chain_spec: Arc<OpChainSpec>) -> eyre::Result<Self> {
+        let conduit = Arc::new(ConduitOpChainSpec::from_op_chain_spec(&chain_spec)?);
+        Ok(Self { inner: OpEvmConfig::optimism(chain_spec), chain_spec: conduit })
+    }
+
+    /// The Conduit configuration this EVM config applies.
+    pub fn conduit_chain_spec(&self) -> &Arc<ConduitOpChainSpec> {
+        &self.chain_spec
     }
 
     /// Returns the receipt builder used by the block executor factory.
@@ -236,7 +245,7 @@ impl ConfigureEvm for ConduitOpEvmConfig {
     type Error = EIP1559ParamError;
     type NextBlockEnvCtx = OpNextBlockEnvAttributes;
     type BlockExecutorFactory = Self;
-    type BlockAssembler = OpBlockAssembler<ConduitOpChainSpec>;
+    type BlockAssembler = OpBlockAssembler;
 
     fn block_executor_factory(&self) -> &Self::BlockExecutorFactory {
         self
@@ -255,7 +264,16 @@ impl ConfigureEvm for ConduitOpEvmConfig {
         parent: &Header,
         attributes: &Self::NextBlockEnvCtx,
     ) -> Result<EvmEnv<OpSpecId>, Self::Error> {
-        self.inner.next_evm_env(parent, attributes).map(|env| self.maybe_apply_limits(env))
+        let mut env = self.inner.next_evm_env(parent, attributes)?;
+        // Upstream cannot derive the base fee of a migrated chain's first OP block; use the
+        // configured one, as the consensus check does.
+        if self.chain_spec.legacy_migration.is_some_and(|m| m.last_legacy_block == parent.number) {
+            env.block_env.basefee = self
+                .chain_spec
+                .next_block_base_fee(parent, attributes.timestamp)
+                .unwrap_or_default();
+        }
+        Ok(self.maybe_apply_limits(env))
     }
 
     fn context_for_block(
@@ -359,13 +377,13 @@ pub struct ConduitOpExecutorBuilder;
 impl<Node> ExecutorBuilder<Node> for ConduitOpExecutorBuilder
 where
     Node: reth_node_builder::node::FullNodeTypes<
-            Types: NodeTypes<ChainSpec = ConduitOpChainSpec, Primitives = OpPrimitives>,
+            Types: NodeTypes<ChainSpec = OpChainSpec, Primitives = OpPrimitives>,
         >,
 {
     type EVM = ConduitOpEvmConfig;
 
     async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
-        Ok(ConduitOpEvmConfig::new(ctx.chain_spec()))
+        ConduitOpEvmConfig::new(ctx.chain_spec())
     }
 }
 
@@ -426,7 +444,7 @@ mod tests {
         serde_json::to_string(&genesis).unwrap()
     }
 
-    fn parse_genesis(json: &str, test_name: &str) -> Arc<ConduitOpChainSpec> {
+    fn parse_genesis(json: &str, test_name: &str) -> Arc<OpChainSpec> {
         let dir = std::env::temp_dir().join(format!("conduit-op-reth-{test_name}-test"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("genesis.json");
@@ -437,7 +455,7 @@ mod tests {
     }
 
     /// Regression test for Karst readiness: a genesis `karstTime` must flow through
-    /// [`ConduitOpChainSpec`] and [`ConduitOpEvmConfig`] into the `KARST` EVM spec
+    /// the parsed chain spec and [`ConduitOpEvmConfig`] into the `KARST` EVM spec
     /// (Osaka semantics, including the EIP-7825 transaction gas cap that the tx pool
     /// reads via `evm_env.cfg_env.tx_gas_limit_cap()`).
     #[test]
@@ -449,13 +467,13 @@ mod tests {
         let spec = ConduitOpChainSpecParser::parse(path.to_str().unwrap()).unwrap();
         std::fs::remove_dir_all(&dir).ok();
 
-        // Hardfork activation is delegated through ConduitOpChainSpec.
+        // Hardfork activation comes from the parsed chain spec.
         assert!(!spec.is_karst_active_at_timestamp(999));
         assert!(spec.is_karst_active_at_timestamp(1000));
         assert!(spec.is_jovian_active_at_timestamp(999));
 
         // ConduitOpEvmConfig delegates evm_env, which selects the KARST spec id.
-        let evm_config = ConduitOpEvmConfig::new(spec);
+        let evm_config = ConduitOpEvmConfig::new(spec).unwrap();
         let pre = Header { timestamp: 999, gas_limit: 30_000_000, ..Default::default() };
         let post = Header { timestamp: 1000, gas_limit: 30_000_000, ..Default::default() };
         let env_pre = evm_config.evm_env(&pre).unwrap();
@@ -483,7 +501,7 @@ mod tests {
         );
         let before = Header { timestamp: 1999, gas_limit: 30_000_000, ..Default::default() };
         let active = Header { timestamp: 2000, gas_limit: 30_000_000, ..Default::default() };
-        let evm_config = ConduitOpEvmConfig::new(spec);
+        let evm_config = ConduitOpEvmConfig::new(spec).unwrap();
 
         let env_before = evm_config.evm_env(&before).unwrap();
         assert_eq!(env_before.cfg_env.spec, OpSpecId::KARST);
@@ -526,7 +544,7 @@ mod tests {
             ),
             "evm-limits-before-karst",
         );
-        let evm_config = ConduitOpEvmConfig::new(spec);
+        let evm_config = ConduitOpEvmConfig::new(spec).unwrap();
 
         let before = Header { timestamp: 499, gas_limit: 30_000_000, ..Default::default() };
         let custom_fork = Header { timestamp: 500, gas_limit: 30_000_000, ..Default::default() };
@@ -545,6 +563,50 @@ mod tests {
         assert_eq!(karst_env.cfg_env.tx_gas_limit_cap, Some(u64::MAX));
     }
 
+    /// Upstream yields no base fee for the child of a migrated chain's last legacy block; payload
+    /// building must use the configured one, matching `ConduitOpConsensus`.
+    #[test]
+    fn next_evm_env_uses_configured_legacy_migration_base_fee() {
+        const LAST_LEGACY_BLOCK: u64 = 100;
+        const FIRST_BLOCK_BASE_FEE: u64 = 7;
+        let mut genesis: serde_json::Value = serde_json::from_str(KARST_GENESIS).unwrap();
+        genesis["config"]["conduit"] = serde_json::json!({
+            "legacyMigration": {
+                "lastLegacyBlock": LAST_LEGACY_BLOCK,
+                "firstBlockBaseFee": FIRST_BLOCK_BASE_FEE
+            }
+        });
+        let spec = parse_genesis(&genesis.to_string(), "legacy-migration-base-fee");
+        let evm_config = ConduitOpEvmConfig::new(spec.clone()).unwrap();
+        let attributes = |timestamp| OpNextBlockEnvAttributes {
+            timestamp,
+            suggested_fee_recipient: Address::ZERO,
+            prev_randao: B256::ZERO,
+            gas_limit: 30_000_000,
+            parent_beacon_block_root: None,
+            extra_data: Bytes::new(),
+        };
+        // A legacy header: its `extraData` is not a Jovian encoding.
+        let legacy = |number| Header {
+            number,
+            timestamp: 10,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            extra_data: Bytes::from(vec![0u8; 32]),
+            ..Default::default()
+        };
+
+        let parent = legacy(LAST_LEGACY_BLOCK);
+        assert_eq!(spec.next_block_base_fee(&parent, 11), None);
+        let env = evm_config.next_evm_env(&parent, &attributes(11)).unwrap();
+        assert_eq!(env.block_env.basefee, FIRST_BLOCK_BASE_FEE);
+
+        // Any other parent keeps upstream's result.
+        let other = legacy(LAST_LEGACY_BLOCK + 1);
+        let env = evm_config.next_evm_env(&other, &attributes(11)).unwrap();
+        assert_eq!(env.block_env.basefee, 0);
+    }
+
     #[test]
     fn evm_limits_fork_leaves_omitted_limits_unchanged() {
         let active = Header { timestamp: 2000, gas_limit: 30_000_000, ..Default::default() };
@@ -553,7 +615,8 @@ mod tests {
             &with_evm_limits_fork(2000, serde_json::json!({ "txGasLimitCap": u64::MAX })),
             "evm-limits-gas-only",
         );
-        let gas_only_env = ConduitOpEvmConfig::new(gas_only_spec).evm_env(&active).unwrap();
+        let gas_only_env =
+            ConduitOpEvmConfig::new(gas_only_spec).unwrap().evm_env(&active).unwrap();
         assert_eq!(gas_only_env.cfg_env.limit_contract_code_size, None);
         assert_eq!(gas_only_env.cfg_env.limit_contract_initcode_size, None);
         assert_eq!(gas_only_env.cfg_env.tx_gas_limit_cap, Some(u64::MAX));
@@ -567,7 +630,8 @@ mod tests {
             ),
             "evm-limits-code-only",
         );
-        let code_only_env = ConduitOpEvmConfig::new(code_only_spec).evm_env(&active).unwrap();
+        let code_only_env =
+            ConduitOpEvmConfig::new(code_only_spec).unwrap().evm_env(&active).unwrap();
         assert_eq!(code_only_env.cfg_env.limit_contract_code_size, Some(TEST_MAX_CODE_SIZE));
         assert_eq!(code_only_env.cfg_env.limit_contract_initcode_size, None);
         // The fork omits `txGasLimitCap`, so the Karst spec cap is left to apply on its own.

@@ -71,6 +71,11 @@ pub struct EvmLimitsFork0Config {
 
 /// Custom chain spec wrapping [`OpChainSpec`] with ConduitOp-specific fork configuration.
 ///
+/// The node itself runs on the plain [`OpChainSpec`] that [`ConduitOpChainSpecParser`] returns:
+/// op-reth's node components only accept that type. The Conduit configuration lives in the
+/// genesis `config.conduit` section, so [`ConduitOpChainSpec::from_op_chain_spec`] rebuilds this
+/// wrapper wherever Conduit behavior needs it (EVM, consensus, RPC add-ons).
+///
 /// Custom hardforks are registered in the inner [`OpChainSpec`] hardfork list by default so they
 /// participate in fork IDs, fork filters, and `forks_iter()`. Dedicated configuration fields carry
 /// the transition data consumed when each custom fork activates. The state override rounds'
@@ -297,8 +302,14 @@ fn exclude_state_override_from_fork_id(op_chain_spec: &OpChainSpec) -> bool {
     STATE_OVERRIDE_FORK_ID_EXCLUDED_CHAIN_IDS.contains(&op_chain_spec.inner.genesis.config.chain_id)
 }
 
+/// Whether Conduit reseals this chain's genesis header without Shanghai fields, so its genesis
+/// hash differs from a plain [`OpChainSpec`] parse of the same genesis.
+pub fn uses_legacy_genesis_header(chain_id: u64) -> bool {
+    LEGACY_CANYON_GENESIS_CHAIN_IDS.contains(&chain_id)
+}
+
 fn use_legacy_genesis_header_for_known_chains(op_chain_spec: &mut OpChainSpec) -> bool {
-    if !LEGACY_CANYON_GENESIS_CHAIN_IDS.contains(&op_chain_spec.inner.genesis.config.chain_id) {
+    if !uses_legacy_genesis_header(op_chain_spec.inner.genesis.config.chain_id) {
         return false;
     }
 
@@ -318,8 +329,9 @@ fn use_legacy_genesis_header_for_known_chains(op_chain_spec: &mut OpChainSpec) -
 
 /// ConduitOp chain specification parser.
 ///
-/// Parses standard OP chain specs and additionally extracts the `"conduit"` section
-/// from genesis JSON (if present) into [`ConduitOpChainSpec`].
+/// Parses chain names and genesis files with Conduit's rules (custom forks in the fork ID, legacy
+/// genesis headers, validation of the `"conduit"` section) and returns the resulting
+/// [`OpChainSpec`], the chain spec type op-reth's node components require.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct ConduitOpChainSpecParser;
@@ -339,25 +351,49 @@ impl From<OpChainSpec> for ConduitOpChainSpec {
 }
 
 impl ChainSpecParser for ConduitOpChainSpecParser {
-    type ChainSpec = ConduitOpChainSpec;
+    type ChainSpec = OpChainSpec;
 
     const SUPPORTED_CHAINS: &'static [&'static str] = SUPPORTED_CHAINS;
 
     fn parse(s: &str) -> eyre::Result<Arc<Self::ChainSpec>> {
-        // Try known OP chain names first.
+        // Known OP chain names carry no Conduit configuration.
         if let Some(op_chain_spec) = generated_chain_value_parser(s) {
-            return Ok(Arc::new(ConduitOpChainSpec::from((*op_chain_spec).clone())));
+            return Ok(op_chain_spec);
         }
-
-        // Parse genesis JSON.
-        let genesis: Genesis = parse_genesis(s)?;
-        Ok(Arc::new(ConduitOpChainSpec::from_genesis(genesis)?))
+        Ok(Arc::new(ConduitOpChainSpec::from_genesis(parse_genesis(s)?)?.inner))
     }
 }
 
 impl ConduitOpChainSpec {
+    /// Parses a chain name, genesis file path or genesis JSON with Conduit's rules.
+    pub fn parse(s: &str) -> eyre::Result<Self> {
+        match generated_chain_value_parser(s) {
+            Some(op_chain_spec) => Ok(Self::from((*op_chain_spec).clone())),
+            None => Self::from_genesis(parse_genesis(s)?),
+        }
+    }
+
+    /// Rebuilds the Conduit configuration of a spec returned by [`ConduitOpChainSpecParser`].
+    ///
+    /// The configuration is read again from the genesis `config.conduit` section. `spec` itself
+    /// becomes the inner spec unchanged, so its genesis header and fork list are kept exactly.
+    pub fn from_op_chain_spec(spec: &OpChainSpec) -> eyre::Result<Self> {
+        let rebuilt = if spec.inner.genesis.config.extra_fields.contains_key("conduit") {
+            Self::build(spec.inner.genesis.clone(), false)?
+        } else {
+            Self::from(spec.clone())
+        };
+        Ok(Self { inner: spec.clone(), ..rebuilt })
+    }
+
     /// Builds a chain specification from genesis data.
     pub fn from_genesis(genesis: Genesis) -> eyre::Result<Self> {
+        Self::build(genesis, true)
+    }
+
+    /// Builds a chain specification from genesis data, printing the Conduit forks it schedules
+    /// when `log` is set.
+    fn build(genesis: Genesis, log: bool) -> eyre::Result<Self> {
         // Extract conduit config from extra_fields before converting to OpChainSpec.
         let extras: GenesisExtraFields = genesis
             .config
@@ -373,7 +409,7 @@ impl ConduitOpChainSpec {
 
         // Convert genesis to OpChainSpec (handles all OP hardfork parsing).
         let mut op_chain_spec: OpChainSpec = genesis.into();
-        if use_legacy_genesis_header_for_known_chains(&mut op_chain_spec) {
+        if use_legacy_genesis_header_for_known_chains(&mut op_chain_spec) && log {
             eprintln!(
                 "Using legacy Canyon genesis header compatibility mode for chain ID {}",
                 op_chain_spec.inner.genesis.config.chain_id
@@ -381,7 +417,9 @@ impl ConduitOpChainSpec {
         }
 
         let chain_id = op_chain_spec.inner.genesis.config.chain_id;
-        if let Some(migration) = legacy_migration {
+        if let Some(migration) = legacy_migration &&
+            log
+        {
             eprintln!(
                 "Legacy migration for chain ID {chain_id}: last legacy block {}, first OP block \
                  base fee {}",
@@ -447,11 +485,13 @@ impl ConduitOpChainSpec {
 
             // Log every scheduled round: an excluded one is absent from the hardfork table reth
             // prints at startup, so this is the only confirmation the operator gets.
-            eprintln!(
-                "{fork} scheduled at timestamp {} for chain ID {chain_id}{}",
-                raw.time,
-                if excluded { " (excluded from fork ID calculation)" } else { "" }
-            );
+            if log {
+                eprintln!(
+                    "{fork} scheduled at timestamp {} for chain ID {chain_id}{}",
+                    raw.time,
+                    if excluded { " (excluded from fork ID calculation)" } else { "" }
+                );
+            }
         }
 
         let evm_limits_fork0 = if let Some(raw) = raw_evm_limits_fork0 {
@@ -603,9 +643,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("genesis.json");
         std::fs::write(&path, json).unwrap();
-        let spec = ConduitOpChainSpecParser::parse(path.to_str().unwrap());
+        // The node path: the parser yields the node's `OpChainSpec`, and the Conduit
+        // configuration is rebuilt from it.
+        let spec = ConduitOpChainSpecParser::parse(path.to_str().unwrap())
+            .and_then(|spec| ConduitOpChainSpec::from_op_chain_spec(&spec));
         std::fs::remove_dir_all(&dir).ok();
-        spec
+        spec.map(Arc::new)
     }
 
     fn parse_spec(json: &str) -> Arc<ConduitOpChainSpec> {
@@ -704,6 +747,7 @@ mod tests {
     fn parse_known_chain_spec() {
         for &chain in ConduitOpChainSpecParser::SUPPORTED_CHAINS {
             let spec = ConduitOpChainSpecParser::parse(chain)
+                .and_then(|spec| ConduitOpChainSpec::from_op_chain_spec(&spec))
                 .unwrap_or_else(|_| panic!("Failed to parse {chain}"));
             assert!(spec.state_override_forks().next().is_none());
         }
@@ -1400,11 +1444,11 @@ mod tests {
         //! activates every OP fork at timestamp 0, so the first OP block's parent (the imported
         //! last Ronin block, `extraData` = 32 zero bytes) is decoded as a Jovian header and fails.
         use super::*;
+        use crate::consensus::ConduitOpConsensus;
         use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams};
         use alloy_primitives::{B64, hex};
         use op_alloy_consensus::encode_jovian_extra_data;
         use reth_consensus::{ConsensusError, HeaderValidator};
-        use reth_optimism_consensus::OpBeaconConsensus;
 
         /// Saigon block 45,528,550, the last Ronin block.
         const LAST_LEGACY_BLOCK: u64 = 45_528_550;
@@ -1483,7 +1527,9 @@ mod tests {
             child: &SealedHeader,
             parent: &SealedHeader,
         ) -> Result<(), ConsensusError> {
-            OpBeaconConsensus::new(spec).validate_header_against_parent(child, parent)
+            ConduitOpConsensus::new(Arc::new(spec.inner.clone()))
+                .unwrap()
+                .validate_header_against_parent(child, parent)
         }
 
         fn assert_base_fee_diff(result: Result<(), ConsensusError>, got: u64, expected: u64) {

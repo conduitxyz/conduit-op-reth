@@ -15,6 +15,7 @@ conduit-op-reth-node.workspace = true
 
 alloy-primitives.workspace = true
 reth-ethereum-cli.workspace = true
+reth-chainspec.workspace = true
 reth-optimism-chainspec.workspace = true
 reth-optimism-cli.workspace = true
 reth-optimism-consensus.workspace = true
