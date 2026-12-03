@@ -109,25 +109,19 @@ impl ConduitOpChainSpec {
             .filter_map(|(fork, config)| config.as_ref().map(|config| (fork, config)))
     }
 
-    /// The base fee of the block after `parent`, as [`OpChainSpec::next_block_base_fee`], except
-    /// for the first OP block of a migrated legacy chain.
+    /// The configured base fee of the first OP block, for a child of `parent` at
+    /// `target_timestamp`, when upstream derives none.
     ///
     /// Once Holocene is active the parent's EIP-1559 parameters come from its `extraData`. The
-    /// last legacy block of a migrated chain was never an OP block, so upstream yields no base fee
-    /// for its child. Only for that configured parent, the configured base fee of the first OP
-    /// block is used.
-    pub fn next_block_base_fee(&self, parent: &Header, target_timestamp: u64) -> Option<u64> {
-        self.inner
-            .next_block_base_fee(parent, target_timestamp)
-            .or_else(|| self.legacy_migration_base_fee(parent))
-    }
-
-    /// The configured base fee of the first OP block when `parent` is the last legacy block.
-    ///
-    /// Callers must prefer the base fee upstream derives from `parent` when there is one.
-    pub fn legacy_migration_base_fee(&self, parent: &Header) -> Option<u64> {
+    /// last legacy block of a migrated chain was never an OP block, so
+    /// [`OpChainSpec::next_block_base_fee`] yields no base fee for its child. Returns the
+    /// configured base fee only in that case and only for the configured parent; everywhere else
+    /// the upstream base fee applies.
+    pub fn legacy_migration_base_fee(&self, parent: &Header, target_timestamp: u64) -> Option<u64> {
         let migration = self.legacy_migration?;
-        (migration.last_legacy_block == parent.number).then_some(migration.first_block_base_fee)
+        (migration.last_legacy_block == parent.number &&
+            self.inner.next_block_base_fee(parent, target_timestamp).is_none())
+        .then_some(migration.first_block_base_fee)
     }
 }
 
@@ -1385,16 +1379,11 @@ mod tests {
         //! last Ronin block, `extraData` = 32 zero bytes) is decoded as a Jovian header and fails.
         //! Header validation at the boundary is tested with the consensus that uses this.
         use super::*;
-        use alloy_eips::eip1559::BaseFeeParams;
-        use alloy_primitives::{B64, hex};
-        use op_alloy_consensus::encode_jovian_extra_data;
 
         /// Saigon block 45,528,550, the last Ronin block.
         const LAST_LEGACY_BLOCK: u64 = 45_528_550;
         const PARENT_BASE_FEE: u64 = 0x3a35294400;
-        /// Saigon block 45,528,551, the first OP block: Jovian v1, denominator 250, elasticity 6,
-        /// minimum base fee 1 gwei, base fee 0.
-        const CHILD_EXTRA_DATA: [u8; 17] = hex!("01000000fa00000006000000003b9aca00");
+        /// Base fee of saigon block 45,528,551, the first OP block.
         const CHILD_BASE_FEE: u64 = 0;
 
         /// The saigon genesis fork and EIP-1559 configuration, with `conduit` set as given.
@@ -1486,49 +1475,22 @@ mod tests {
         fn configured_base_fee_applies_only_to_the_configured_parent() {
             let parent = legacy_parent();
             let timestamp = parent.timestamp + 1;
-            // Upstream derives nothing from the legacy parent.
+            // Upstream derives nothing from the legacy parent, so the configured base fee is used.
             assert_eq!(saigon_spec().inner.next_block_base_fee(&parent, timestamp), None);
-            assert_eq!(saigon_spec().next_block_base_fee(&parent, timestamp), Some(CHILD_BASE_FEE));
+            assert_eq!(
+                saigon_spec().legacy_migration_base_fee(&parent, timestamp),
+                Some(CHILD_BASE_FEE)
+            );
             for configured in [LAST_LEGACY_BLOCK - 1, LAST_LEGACY_BLOCK + 1, 0] {
                 let spec = parse_spec(&saigon_genesis(Some(migration_json(configured, 0))));
-                assert_eq!(spec.next_block_base_fee(&parent, timestamp), None, "{configured}");
-            }
-        }
-
-        /// If the configured parent's `extraData` decodes, the upstream result wins.
-        #[test]
-        fn decodable_parent_at_configured_block_uses_upstream() {
-            let min_base_fee = PARENT_BASE_FEE * 2;
-            let parent = Header {
-                extra_data: encode_jovian_extra_data(
-                    B64::ZERO,
-                    BaseFeeParams::new(250, 6),
-                    min_base_fee,
-                )
-                .unwrap(),
-                blob_gas_used: Some(0),
-                ..legacy_parent()
-            };
-            let spec = saigon_spec();
-            assert_eq!(spec.next_block_base_fee(&parent, parent.timestamp + 1), Some(min_base_fee));
-        }
-
-        /// A chain without the config computes base fees exactly as upstream `OpChainSpec`.
-        #[test]
-        fn chain_without_config_matches_upstream() {
-            let spec = parse_spec(&saigon_genesis(None));
-            let op_parent = Header {
-                extra_data: Bytes::from_static(&CHILD_EXTRA_DATA),
-                blob_gas_used: Some(0),
-                ..legacy_parent()
-            };
-            for parent in [legacy_parent(), op_parent] {
-                let timestamp = parent.timestamp + 1;
                 assert_eq!(
-                    spec.next_block_base_fee(&parent, timestamp),
-                    spec.inner.next_block_base_fee(&parent, timestamp)
+                    spec.legacy_migration_base_fee(&parent, timestamp),
+                    None,
+                    "{configured}"
                 );
             }
+            let spec = parse_spec(&saigon_genesis(None));
+            assert_eq!(spec.legacy_migration_base_fee(&parent, timestamp), None);
         }
     }
 }

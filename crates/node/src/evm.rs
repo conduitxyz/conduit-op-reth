@@ -256,7 +256,15 @@ impl ConfigureEvm for ConduitOpEvmConfig {
         parent: &Header,
         attributes: &Self::NextBlockEnvCtx,
     ) -> Result<EvmEnv<OpSpecId>, Self::Error> {
-        self.inner.next_evm_env(parent, attributes).map(|env| self.maybe_apply_limits(env))
+        let mut env = self.inner.next_evm_env(parent, attributes)?;
+        // Upstream derives no base fee for the child of a migrated chain's last legacy block and
+        // falls back to 0; build it with the configured base fee, as consensus expects.
+        if let Some(base_fee) =
+            self.chain_spec.legacy_migration_base_fee(parent, attributes.timestamp)
+        {
+            env.block_env.basefee = base_fee;
+        }
+        Ok(self.maybe_apply_limits(env))
     }
 
     fn context_for_block(

@@ -84,9 +84,8 @@ impl HeaderValidator for ConduitOpConsensus {
         header: &SealedHeader,
         parent: &SealedHeader,
     ) -> Result<(), ConsensusError> {
-        // The configured base fee applies only where upstream derives none from the parent.
-        if self.chain_spec.inner.next_block_base_fee(parent.header(), header.timestamp()).is_none() &&
-            let Some(base_fee) = self.chain_spec.legacy_migration_base_fee(parent.header())
+        if let Some(base_fee) =
+            self.chain_spec.legacy_migration_base_fee(parent.header(), header.timestamp())
         {
             let parent = self.parent_deriving_base_fee(parent, base_fee, header.timestamp());
             return self.inner.validate_header_against_parent(header, &parent);
