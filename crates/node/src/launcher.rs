@@ -7,7 +7,7 @@
 
 use crate::{
     call_bundle::BoundedCallBundle,
-    chainspec::ConduitOpChainSpec,
+    chainspec::{ConduitOpChainSpec, LegacyMigrationConfig},
     flashblocks_state::{FlashblocksCallApiServer, FlashblocksCallExt, PendingFlashblockState},
     get_proof_cap::{CappedGetProof, CappedGetProofApiServer, CappedHistoricalGetProof},
     hardforks::{ConduitOpHardfork, ConduitOpHardforks},
@@ -68,6 +68,7 @@ pub async fn launch_node(
         );
     }
 
+    let legacy_migration = conduit_chain.legacy_migration;
     if !args.proofs_history {
         let flashblocks_enabled = args.flashblocks_url.is_some();
         let mut node = ConduitOpNode::new(args);
@@ -78,7 +79,7 @@ pub async fn launch_node(
                 let sequencer_client = ctx.registry.eth_api().sequencer_client().cloned();
                 install_flashblocks_call_overrides(&mut ctx, flashblocks_enabled)?;
                 install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client)?;
-                install_call_bundle_bounds(&mut ctx)?;
+                install_call_bundle_bounds(&mut ctx, legacy_migration)?;
                 let get_proof = CappedGetProof(ctx.registry.eth_api().clone()).into_rpc();
                 ctx.modules
                     .add_or_replace_if_module_configured(RethRpcModule::Eth, get_proof.clone())?;
@@ -106,7 +107,15 @@ pub async fn launch_node(
             path.display()
         );
     }
-    launch_with_proof_history(builder, args, mdbx, slipstream_enabled, historical_rpc_block).await
+    launch_with_proof_history(
+        builder,
+        args,
+        mdbx,
+        slipstream_enabled,
+        historical_rpc_block,
+        legacy_migration,
+    )
+    .await
 }
 
 /// Installs the ExEx, RPC overrides, and metrics hook for proof history, then launches the node.
@@ -116,6 +125,7 @@ async fn launch_with_proof_history<S>(
     mdbx: Arc<S>,
     slipstream_enabled: bool,
     historical_rpc_block: Option<u64>,
+    legacy_migration: Option<LegacyMigrationConfig>,
 ) -> eyre::Result<(), ErrReport>
 where
     S: OpProofsStore + DatabaseMetrics + Send + Sync + 'static,
@@ -152,7 +162,7 @@ where
             let sequencer_client = ctx.registry.eth_api().sequencer_client().cloned();
             install_flashblocks_call_overrides(&mut ctx, flashblocks_enabled)?;
             install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client)?;
-            install_call_bundle_bounds(&mut ctx)?;
+            install_call_bundle_bounds(&mut ctx, legacy_migration)?;
 
             info!(target: "reth::cli", "Installing proofs-history RPC overrides (eth_getProof, debug_executePayload)");
             let api_ext = CappedHistoricalGetProof(EthApiExt::new(
@@ -218,13 +228,16 @@ where
 }
 
 /// Replaces reth's `eth_callBundle` with [`BoundedCallBundle`] on transports that serve `eth`.
-fn install_call_bundle_bounds<N, EthApi>(ctx: &mut RpcContext<'_, N, EthApi>) -> eyre::Result<()>
+fn install_call_bundle_bounds<N, EthApi>(
+    ctx: &mut RpcContext<'_, N, EthApi>,
+    legacy_migration: Option<LegacyMigrationConfig>,
+) -> eyre::Result<()>
 where
     N: FullNodeComponents,
     EthApi: FullEthApi + Clone + Send + Sync + 'static,
     ErrorObject<'static>: From<<EthApi as EthApiTypes>::Error>,
 {
-    let bundle = BoundedCallBundle::new(ctx.registry.eth_api().clone());
+    let bundle = BoundedCallBundle::new(ctx.registry.eth_api().clone(), legacy_migration);
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
     Ok(())
 }

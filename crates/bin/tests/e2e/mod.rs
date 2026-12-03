@@ -164,6 +164,21 @@ macro_rules! advance {
     ($ctx:expr) => {{
         let payload = $ctx.advance_block().await?;
         $ctx.wait_block(payload.block().number, payload.block().hash(), false).await?;
+        // The txpool picks up fork-dependent limits when its maintenance task processes the new
+        // head, which can lag the head becoming canonical. It records the block only after
+        // updating its validator, so wait for that before callers submit transactions.
+        let start = std::time::Instant::now();
+        while reth_transaction_pool::TransactionPool::block_info(&$ctx.inner.pool)
+            .last_seen_block_hash !=
+            payload.block().hash()
+        {
+            eyre::ensure!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "txpool did not process block {}",
+                payload.block().number
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         payload
     }};
 }

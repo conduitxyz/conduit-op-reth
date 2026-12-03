@@ -3,11 +3,12 @@
 //! UPSTREAM-MIRROR: paradigmxyz/reth#28253, which is not in the pinned `ethereum-optimism/reth`
 //! (`op-v2.6.0-2`) tag. Delete this module once a dependency bump brings it in.
 
-use alloy_consensus::{EnvKzgSettings, Transaction as _, transaction::TxHashRef};
+use alloy_consensus::{BlockHeader as _, EnvKzgSettings, Transaction as _, transaction::TxHashRef};
 use alloy_eips::eip7840::BlobParams;
 use alloy_evm::env::BlockEnvironment;
 use alloy_primitives::{Keccak256, U256, uint};
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse, EthCallBundleTransactionResult};
+use conduit_op_reth_chainspec::chainspec::LegacyMigrationConfig;
 use jsonrpsee::core::{RpcResult, async_trait};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{ConfigureEvm, Evm};
@@ -42,15 +43,18 @@ const MIN_TRANSACTION_GAS: u64 = 21_000;
 ///   charged with each transaction's EVM gas. No OP fork maps to EIP-8037's split pools yet.
 /// - Bundles whose transactions cannot all pay the 21,000 intrinsic gas within the block gas limit
 ///   are rejected before any signature is recovered.
+/// - The default base fee on top of a migrated chain's last legacy block is the configured base fee
+///   of its first OP block, which the node's `OpChainSpec` does not know.
 #[derive(Debug)]
 pub struct BoundedCallBundle<Eth> {
     eth_api: Eth,
+    legacy_migration: Option<LegacyMigrationConfig>,
 }
 
 impl<Eth> BoundedCallBundle<Eth> {
-    /// Creates a new [`BoundedCallBundle`].
-    pub const fn new(eth_api: Eth) -> Self {
-        Self { eth_api }
+    /// Creates a new [`BoundedCallBundle`] for a chain with the given legacy migration, if any.
+    pub const fn new(eth_api: Eth, legacy_migration: Option<LegacyMigrationConfig>) -> Self {
+        Self { eth_api, legacy_migration }
     }
 }
 
@@ -179,6 +183,12 @@ where
             .provider()
             .chain_spec()
             .next_block_base_fee(&parent, evm_env.block_env.timestamp().saturating_to())
+            .or_else(|| {
+                // Mirrors `ConduitOpChainSpec::next_block_base_fee`.
+                let migration = self.legacy_migration?;
+                (migration.last_legacy_block == parent.number())
+                    .then_some(migration.first_block_base_fee)
+            })
         {
             evm_env.block_env.inner_mut().basefee = next_base_fee;
         }

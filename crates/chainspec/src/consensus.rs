@@ -21,7 +21,8 @@ use std::sync::Arc;
 ///
 /// op-reth's consensus only accepts [`OpChainSpec`], which cannot carry Conduit's rules. The
 /// only rule that affects consensus is the configured base fee of a migrated legacy chain's first
-/// OP block ([`ConduitOpChainSpec::next_block_base_fee`]); every other check is upstream's.
+/// OP block (`EthChainSpec::next_block_base_fee` on [`ConduitOpChainSpec`]); every other check is
+/// upstream's.
 #[derive(Debug, Clone)]
 pub struct ConduitOpConsensus {
     inner: OpBeaconConsensus,

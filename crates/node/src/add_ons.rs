@@ -175,7 +175,7 @@ fn remove_unserved_rpc_methods(modules: &mut TransportRpcModules, auth_module: &
 
 /// UPSTREAM-MIRROR(copy): op-reth/v2.11.0 `<OpAddOns as NodeAddOns>::launch_add_ons`
 ///
-/// Differs only in the historical RPC cutoff (see [`historical_rpc_cutoff`]) and
+/// Differs only in the historical RPC cutoff (see `historical_rpc_cutoff`) and
 /// in launching the `EB` Engine API. Re-check this copy on every op-reth upgrade.
 impl<N, EB> NodeAddOns<N> for ConduitOpAddOns<N, EB>
 where

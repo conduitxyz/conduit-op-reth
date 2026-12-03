@@ -18,7 +18,6 @@ reth-ethereum-cli.workspace = true
 reth-chainspec.workspace = true
 reth-optimism-chainspec.workspace = true
 reth-optimism-cli.workspace = true
-reth-optimism-consensus.workspace = true
 reth-optimism-node.workspace = true
 reth-node-builder.workspace = true
 reth-node-core.workspace = true

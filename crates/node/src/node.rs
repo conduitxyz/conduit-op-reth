@@ -12,11 +12,11 @@ use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_node::{
     DerivedPayloadServiceBuilder, OpDAConfig, OpEngineTypes, OpNodeTypes, OpStorage,
     args::RollupArgs,
-    node::{OpAddOnsBuilder, OpNetworkBuilder, OpPayloadBuilder, OpPoolBuilder},
+    node::{OpNetworkBuilder, OpNode, OpPayloadBuilder, OpPoolBuilder},
 };
 use reth_optimism_payload_builder::{
     OpPayloadAttrs,
-    config::{OpBuilderConfig, OpGasLimitConfig, OperatorSdmOptIn},
+    config::{OpGasLimitConfig, OperatorSdmOptIn},
 };
 use reth_optimism_primitives::OpPrimitives;
 use reth_optimism_txpool::interop::InteropFailsafe;
@@ -82,19 +82,17 @@ impl ConduitOpNode {
         self
     }
 
-    /// The [`OpBuilderConfig`] this node's payload builder is configured with.
+    /// Upstream's [`OpNode`] holding this node's arguments and shared configuration handles.
     ///
-    /// Assembled as a struct literal rather than through the individual `with_*` setters: because
-    /// [`OpBuilderConfig`] is not `#[non_exhaustive]`, an upstream field addition breaks the build
-    /// here instead of silently defaulting on our node.
-    fn builder_config(&self) -> OpBuilderConfig {
-        OpBuilderConfig {
-            da_config: self.da_config.clone(),
-            gas_limit_config: self.gas_limit_config.clone(),
-            operator_sdm_opt_in: self.operator_sdm_opt_in.clone(),
-            interop_failsafe: self.interop_failsafe.clone(),
-            max_uncompressed_block_size: self.args.max_uncompressed_block_size,
-        }
+    /// The pool, payload builder and add-ons are built from its helpers, so settings upstream adds
+    /// to them reach this node without copying their construction here.
+    fn op_node(&self) -> OpNode {
+        let mut node = OpNode::new(self.args.clone());
+        node.da_config = self.da_config.clone();
+        node.gas_limit_config = self.gas_limit_config.clone();
+        node.operator_sdm_opt_in = self.operator_sdm_opt_in.clone();
+        node.interop_failsafe = self.interop_failsafe.clone();
+        node
     }
 }
 
@@ -123,46 +121,29 @@ where
     >;
 
     fn components_builder(&self) -> Self::ComponentsBuilder {
-        let RollupArgs { disable_txpool_gossip, compute_pending_block, discovery_v4, .. } =
-            self.args;
+        let RollupArgs { disable_txpool_gossip, discovery_v4, .. } = self.args;
+        let op_node = self.op_node();
         ComponentsBuilder::default()
             .node_types::<N>()
             .executor(ConduitOpExecutorBuilder)
-            .pool(
-                OpPoolBuilder::default()
-                    .with_enable_tx_conditional(self.args.enable_tx_conditional)
-                    .with_interop(
-                        self.args.interop_http.clone(),
-                        self.args.interop_min_responses,
-                        self.args.interop_safety_level,
-                    )
-                    .with_interop_failsafe(self.interop_failsafe.clone()),
-            )
+            .pool(op_node.standard_pool_builder())
             // Derived attributes must execute before FCU returns. Keep our custom EVM in
-            // both the synchronous validation path and the normal payload service.
+            // both the synchronous validation path and the normal payload service. Upstream's
+            // `OpPayloadServiceBuilder` is not used: its testing SDM policy builds with a stock
+            // `OpEvmConfig`, which would skip Conduit's forks.
             .payload(DerivedPayloadServiceBuilder::new(BasicPayloadServiceBuilder::new(
-                OpPayloadBuilder::new(compute_pending_block)
-                    .with_builder_config(self.builder_config()),
+                op_node.payload_builder(),
             )))
             .network(OpNetworkBuilder::new(disable_txpool_gossip, !discovery_v4))
             .consensus(ConduitOpConsensusBuilder)
     }
 
     fn add_ons(&self) -> Self::AddOns {
-        let add_ons = OpAddOnsBuilder::default()
-            .with_sequencer(self.args.sequencer.clone())
-            .with_sequencer_headers(self.args.sequencer_headers.clone())
-            .with_da_config(self.da_config.clone())
-            .with_gas_limit_config(self.gas_limit_config.clone())
-            .with_operator_sdm_opt_in(self.operator_sdm_opt_in.clone())
-            .with_enable_tx_conditional(self.args.enable_tx_conditional)
-            .with_min_suggested_priority_fee(self.args.min_suggested_priority_fee)
-            .with_historical_rpc(self.args.historical_rpc.clone())
-            .with_flashblocks(self.args.flashblocks_url.clone())
-            .with_flashblock_consensus(self.args.flashblock_consensus)
-            .with_retain_forwarded_txs(self.args.retain_forwarded_txs)
-            .build();
-        ConduitOpAddOns::new(add_ons, self.args.enable_tx_conditional, self.historical_rpc_block)
+        ConduitOpAddOns::new(
+            self.op_node().add_ons_builder().build(),
+            self.args.enable_tx_conditional,
+            self.historical_rpc_block,
+        )
     }
 }
 
