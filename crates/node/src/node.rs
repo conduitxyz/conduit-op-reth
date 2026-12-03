@@ -198,11 +198,12 @@ where
     /// UPSTREAM-MIRROR(copy): optimism@op-reth/v2.11.0
     /// `<reth_optimism_node::node::OpAddOns as NodeAddOns>::launch_add_ons`
     ///
-    /// Upstream no longer lets a node replace the historical RPC middleware it installs. The one
-    /// divergence: the historical RPC cutoff is `--rollup.historicalrpc.block`, else genesis
-    /// `conduit.migrationBlock`, else Bedrock (upstream's only choice). `eth_capabilities` still
-    /// reports Bedrock as the oldest block, as upstream does. Diff against upstream on every
-    /// op-reth bump.
+    /// Upstream hard-codes the historical RPC cutoff, and `OpAddOns::rpc_add_ons` is fixed to the
+    /// `Identity` middleware type, so a layer added before delegating does not fit back into
+    /// `OpAddOns`. The one divergence: the historical RPC cutoff is `--rollup.historicalrpc.block`,
+    /// else genesis `conduit.migrationBlock`, else Bedrock (upstream's only choice).
+    /// `eth_capabilities` still reports Bedrock as the oldest block, as upstream does. Diff
+    /// against upstream on every op-reth bump.
     async fn launch_add_ons(self, ctx: AddOnsContext<'_, N>) -> eyre::Result<Self::Handle> {
         ensure_no_computed_bals(&ctx.config.rpc.rpc_state_cache)?;
 

@@ -79,8 +79,9 @@ fn main() {
         |builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
          args: ConduitRollupArgs| async move {
             info!(target: "reth::cli", "Launching conduit-op-reth node");
-            launcher::launch_node(builder, args.rollup, args.slipstream, args.historical_rpc_block)
-                .await
+            let mut node = ConduitOpNode::new(args.rollup);
+            node.historical_rpc_block = args.historical_rpc_block;
+            launcher::launch_node(builder, node, args.slipstream).await
         },
     ) {
         eprintln!("Error: {err:?}");

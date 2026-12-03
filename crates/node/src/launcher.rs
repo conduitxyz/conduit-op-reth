@@ -39,11 +39,10 @@ use tracing::{info, warn};
 /// overrides.
 pub async fn launch_node(
     builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
-    args: RollupArgs,
+    node: ConduitOpNode,
     slipstream_enabled: bool,
-    historical_rpc_block: Option<u64>,
 ) -> eyre::Result<(), ErrReport> {
-    validate_slipstream_config(&args, slipstream_enabled)?;
+    validate_slipstream_config(node.args(), slipstream_enabled)?;
     let config = builder.config();
     let conduit_spec = ConduitOpChainSpec::new(config.chain.clone())?;
     eyre::ensure!(
@@ -65,10 +64,8 @@ pub async fn launch_node(
         );
     }
 
-    if !args.proofs_history {
-        let flashblocks_enabled = args.flashblocks_url.is_some();
-        let mut node = ConduitOpNode::new(args);
-        node.historical_rpc_block = historical_rpc_block;
+    if !node.args().proofs_history {
+        let flashblocks_enabled = node.args().flashblocks_url.is_some();
         let handle = builder
             .node(node)
             .extend_rpc_modules(move |mut ctx| {
@@ -83,7 +80,7 @@ pub async fn launch_node(
     }
 
     // Defaults to `<reth-data-dir>/historical-proofs` when not supplied.
-    let path = args.history.resolve_storage_path(builder.config().datadir().as_ref());
+    let path = node.args().history.resolve_storage_path(builder.config().datadir().as_ref());
 
     info!(target: "reth::cli", "Using on-disk storage for proofs history (v2)");
     let mdbx = Arc::new(
@@ -98,16 +95,15 @@ pub async fn launch_node(
             path.display()
         );
     }
-    launch_with_proof_history(builder, args, mdbx, slipstream_enabled, historical_rpc_block).await
+    launch_with_proof_history(builder, node, mdbx, slipstream_enabled).await
 }
 
 /// Installs the ExEx, RPC overrides, and metrics hook for proof history, then launches the node.
 async fn launch_with_proof_history<S>(
     builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
-    args: RollupArgs,
+    node: ConduitOpNode,
     mdbx: Arc<S>,
     slipstream_enabled: bool,
-    historical_rpc_block: Option<u64>,
 ) -> eyre::Result<(), ErrReport>
 where
     S: OpProofsStore + DatabaseMetrics + Send + Sync + 'static,
@@ -115,12 +111,9 @@ where
     let storage: OpProofsStorage<Arc<S>> = mdbx.clone().into();
     let storage_exec = storage.clone();
 
-    let RollupArgs { proofs_history_window, proofs_history_verification_interval, .. } =
-        args.clone();
-    let proofs_history_window = proofs_history_window.window;
-    let flashblocks_enabled = args.flashblocks_url.is_some();
-    let mut node = ConduitOpNode::new(args);
-    node.historical_rpc_block = historical_rpc_block;
+    let proofs_history_window = node.args().proofs_history_window.window;
+    let proofs_history_verification_interval = node.args().proofs_history_verification_interval;
+    let flashblocks_enabled = node.args().flashblocks_url.is_some();
 
     let handle = builder
         .node(node)

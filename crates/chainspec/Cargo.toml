@@ -11,12 +11,10 @@ workspace = true
 
 [dependencies]
 alloy-consensus.workspace = true
-alloy-eips.workspace = true
 alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 reth-chainspec.workspace = true
 reth-cli.workspace = true
-reth-network-peers.workspace = true
 reth-optimism-chainspec = { workspace = true, features = ["reth-codec", "superchain-configs"] }
 reth-optimism-forks.workspace = true
 reth-primitives-traits.workspace = true
@@ -26,4 +24,4 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-op-alloy-consensus.workspace = true
+alloy-eips.workspace = true
