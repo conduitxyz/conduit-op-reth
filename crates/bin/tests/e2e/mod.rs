@@ -1,7 +1,8 @@
 use alloy_primitives::{Address, B64, B256, Bytes, b256, hex};
-use conduit_op_reth_node::chainspec::{ConduitOpChainSpec, ConduitOpChainSpecParser};
+use conduit_op_reth_node::chainspec::ConduitOpChainSpecParser;
 use reth_cli::chainspec::ChainSpecParser;
 use reth_node_core::{args::RpcServerArgs, node_config::NodeConfig};
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_node::{OpPayloadAttributes, payload::OpPayloadAttrs};
 use std::sync::Arc;
 
@@ -101,8 +102,8 @@ pub fn build_genesis_with_override(
     serde_json::to_string(&genesis).unwrap()
 }
 
-/// Parse a genesis JSON string into an `Arc<ConduitOpChainSpec>` via a temp file.
-pub fn parse_chain_spec(genesis_json: &str) -> Arc<ConduitOpChainSpec> {
+/// Parse a genesis JSON string with Conduit's parser, as the node does, via a temp file.
+pub fn parse_chain_spec(genesis_json: &str) -> Arc<OpChainSpec> {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
     let path = dir.path().join("genesis.json");
     std::fs::write(&path, genesis_json).unwrap();
@@ -110,7 +111,7 @@ pub fn parse_chain_spec(genesis_json: &str) -> Arc<ConduitOpChainSpec> {
 }
 
 /// Build a `NodeConfig` tuned for deterministic e2e tests.
-fn test_node_config(chain_spec: Arc<ConduitOpChainSpec>) -> NodeConfig<ConduitOpChainSpec> {
+fn test_node_config(chain_spec: Arc<OpChainSpec>) -> NodeConfig<OpChainSpec> {
     let mut c = NodeConfig::new(chain_spec)
         .with_unused_ports()
         .with_disabled_discovery()

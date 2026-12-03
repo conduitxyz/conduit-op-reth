@@ -24,5 +24,3 @@ serde_json.workspace = true
 
 [dev-dependencies]
 op-alloy-consensus.workspace = true
-reth-consensus.workspace = true
-reth-optimism-consensus.workspace = true

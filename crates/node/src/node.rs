@@ -1,66 +1,67 @@
 use crate::{
-    chainspec::ConduitOpChainSpec, evm::ConduitOpExecutorBuilder, pool::ConduitOpPoolBuilder,
+    chainspec::ConduitOpChainSpec, consensus::ConduitOpConsensusBuilder,
+    evm::ConduitOpExecutorBuilder,
 };
+use reth_chainspec::ChainSpecProvider;
 use reth_engine_local::LocalPayloadAttributesBuilder;
 use reth_node_api::{
     AddOnsContext, FullNodeComponents, NodeAddOns, PayloadAttributesBuilder, PayloadTypes,
 };
 use reth_node_builder::{
     DebugNode, Node, NodeAdapter, NodeComponentsBuilder, NodeTypes,
-    components::{BasicPayloadServiceBuilder, ComponentsBuilder},
+    components::ComponentsBuilder,
     node::FullNodeTypes,
     rpc::{
-        BasicEngineValidatorBuilder, EngineValidatorAddOn, EthApiBuilder, RethRpcAddOns, RpcHooks,
+        BasicEngineValidatorBuilder, EngineValidatorAddOn, EngineValidatorBuilder, EthApiBuilder,
+        RethRpcAddOns, RpcHandle, RpcHooks, RpcModuleContainer,
     },
 };
+use reth_node_core::args::RpcStateCacheArgs;
+use reth_optimism_evm::{ConfigurePostExecEvm, OpNextBlockEnvAttributes};
+use reth_optimism_forks::{OpHardfork, OpHardforks};
 use reth_optimism_node::{
-    DerivedPayloadServiceBuilder, OpDAConfig, OpEngineApiBuilder, OpEngineTypes, OpStorage,
+    DerivedPayloadServiceBuilder, OpEngineTypes, OpNode, OpPayloadServiceBuilder, OpStorage,
     args::RollupArgs,
-    node::{
-        OpAddOns, OpAddOnsBuilder, OpConsensusBuilder, OpEngineValidatorBuilder, OpFullNodeTypes,
-        OpNetworkBuilder, OpNodeTypes, OpPayloadBuilder, OpPoolBuilder,
-    },
+    maintain_chain_head_metrics,
+    node::{OpAddOns, OpEngineValidatorBuilder, OpNetworkBuilder, OpNodeTypes, OpPoolBuilder},
 };
-use reth_optimism_payload_builder::{
-    OpPayloadAttrs,
-    config::{OpBuilderConfig, OpGasLimitConfig, OperatorSdmOptIn},
-};
-use reth_optimism_primitives::OpPrimitives;
+use reth_optimism_payload_builder::OpPayloadAttrs;
+use reth_optimism_primitives::{OpPrimitives, OpTransactionSigned};
 use reth_optimism_rpc::{
-    eth::OpEthApiBuilder,
+    SequencerClient,
+    eth::{
+        OpEthApiBuilder,
+        capabilities::{OpEthCapabilities, OpEthCapabilitiesApiServer},
+        ext::OpEthExtApi,
+    },
     historical::{HistoricalRpc, HistoricalRpcClient},
+    miner::{MinerApiExtServer, OpMinerExtApi},
+    sdm_admin::{OpSdmAdminApi, SdmAdminApiServer},
+    witness::{DebugExecutionWitnessApiServer, OpDebugPostExecApiServer, OpDebugWitnessApi},
 };
-use reth_optimism_txpool::interop::InteropFailsafe;
+use reth_optimism_txpool::OpPooledTx;
 use reth_primitives_traits::SealedHeader;
+use reth_provider::CanonStateSubscriptions;
+use reth_rpc_api::{
+    DebugApiServer, EthConfigApiServer, L2EthApiExtServer, eth::helpers::config::EthConfigHandler,
+};
+use reth_rpc_builder::{TransportRpcModules, auth::AuthRpcModule};
+use reth_rpc_server_types::RethRpcModule;
+use reth_transaction_pool::TransactionPool;
 use std::sync::Arc;
+use tracing::{debug, info};
 
 /// Type configuration for the ConduitOp OP Stack node.
+///
+/// Runs upstream's [`OpNode`] with Conduit's EVM (state overrides, EVM limits), Conduit's
+/// consensus (legacy migration boundary) and Conduit's historical RPC cutoff.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ConduitOpNode {
-    /// Optimism rollup arguments.
-    pub args: RollupArgs,
-    /// Opt in to tracked sender nonce enforcement. Disabled by default; reorgs can lower nonces.
-    pub enforce_tracked_nonce: bool,
+    /// Upstream node, which owns the rollup arguments and the payload builder's shared config.
+    pub inner: OpNode,
     /// CLI historical RPC cutoff, taking precedence over genesis `conduit.migrationBlock`.
     pub historical_rpc_block: Option<u64>,
-    /// Data availability configuration for the OP builder.
-    ///
-    /// Used to throttle the size of the data availability payloads (configured by the batcher via
-    /// the `miner_` api).
-    ///
-    /// By default no throttling is applied.
-    pub da_config: OpDAConfig,
-    /// Gas limit configuration for the OP builder.
-    /// Used to control the gas limit of the blocks produced by the OP builder (configured by the
-    /// batcher via the `miner_` api).
-    pub gas_limit_config: OpGasLimitConfig,
-    /// Local operator opt-in for SDM `PostExec` production. Shared (via Arc clones) between the
-    /// payload builder and the `admin_setOperatorSdmOptIn` RPC handler.
-    pub operator_sdm_opt_in: OperatorSdmOptIn,
-    /// Interop failsafe gate shared between the txpool's interop filter client and payload
-    /// builder.
-    pub interop_failsafe: InteropFailsafe,
 }
 
 impl Default for ConduitOpNode {
@@ -72,172 +73,296 @@ impl Default for ConduitOpNode {
 impl ConduitOpNode {
     /// Creates a new instance of the ConduitOp node type.
     pub fn new(args: RollupArgs) -> Self {
-        let operator_sdm_opt_in = OperatorSdmOptIn::configured(args.operator_sdm_opt_in);
-        Self {
-            args,
-            enforce_tracked_nonce: false,
-            historical_rpc_block: None,
-            da_config: OpDAConfig::default(),
-            gas_limit_config: OpGasLimitConfig::default(),
-            operator_sdm_opt_in,
-            interop_failsafe: InteropFailsafe::default(),
-        }
+        Self { inner: OpNode::new(args), historical_rpc_block: None }
     }
 
-    /// Configure the data availability configuration for the OP builder.
-    pub fn with_da_config(mut self, da_config: OpDAConfig) -> Self {
-        self.da_config = da_config;
-        self
+    /// The rollup arguments.
+    pub const fn args(&self) -> &RollupArgs {
+        &self.inner.args
     }
 
-    /// Configure the gas limit configuration for the OP builder.
-    pub fn with_gas_limit_config(mut self, gas_limit_config: OpGasLimitConfig) -> Self {
-        self.gas_limit_config = gas_limit_config;
-        self
-    }
-
-    /// The [`OpBuilderConfig`] this node's payload builder is configured with.
-    ///
-    /// Assembled as a struct literal rather than through the individual `with_*` setters: because
-    /// [`OpBuilderConfig`] is not `#[non_exhaustive]`, an upstream field addition breaks the build
-    /// here instead of silently defaulting on our node.
-    fn builder_config(&self) -> OpBuilderConfig {
-        OpBuilderConfig {
-            da_config: self.da_config.clone(),
-            gas_limit_config: self.gas_limit_config.clone(),
-            operator_sdm_opt_in: self.operator_sdm_opt_in.clone(),
-            interop_failsafe: self.interop_failsafe.clone(),
-            max_uncompressed_block_size: self.args.max_uncompressed_block_size,
-        }
+    /// Mutable rollup arguments. Set them before building components or add-ons.
+    pub const fn args_mut(&mut self) -> &mut RollupArgs {
+        &mut self.inner.args
     }
 }
 
 impl NodeTypes for ConduitOpNode {
     type Primitives = OpPrimitives;
-    type ChainSpec = ConduitOpChainSpec;
+    type ChainSpec = reth_optimism_chainspec::OpChainSpec;
     type Storage = OpStorage;
     type Payload = OpEngineTypes;
 }
 
+/// Upstream's stock components, with Conduit's executor and consensus.
+pub type ConduitOpComponentsBuilder<N> = ComponentsBuilder<
+    N,
+    OpPoolBuilder,
+    DerivedPayloadServiceBuilder<OpPayloadServiceBuilder>,
+    OpNetworkBuilder,
+    ConduitOpExecutorBuilder,
+    ConduitOpConsensusBuilder,
+>;
+
 impl<N> Node<N> for ConduitOpNode
 where
-    N: FullNodeTypes<
-        Types: OpFullNodeTypes + OpNodeTypes + NodeTypes<ChainSpec = ConduitOpChainSpec>,
-    >,
+    N: FullNodeTypes<Types: OpNodeTypes>,
 {
-    type ComponentsBuilder = ComponentsBuilder<
-        N,
-        ConduitOpPoolBuilder,
-        DerivedPayloadServiceBuilder<BasicPayloadServiceBuilder<OpPayloadBuilder>>,
-        OpNetworkBuilder,
-        ConduitOpExecutorBuilder,
-        OpConsensusBuilder,
-    >;
+    type ComponentsBuilder = ConduitOpComponentsBuilder<N>;
 
     type AddOns = ConduitOpAddOns<
         NodeAdapter<N, <Self::ComponentsBuilder as NodeComponentsBuilder<N>>::Components>,
     >;
 
     fn components_builder(&self) -> Self::ComponentsBuilder {
-        let RollupArgs { disable_txpool_gossip, compute_pending_block, discovery_v4, .. } =
-            self.args;
-        ComponentsBuilder::default()
-            .node_types::<N>()
+        self.inner
+            .components()
             .executor(ConduitOpExecutorBuilder)
-            .pool(ConduitOpPoolBuilder {
-                inner: OpPoolBuilder::default()
-                    .with_enable_tx_conditional(self.args.enable_tx_conditional)
-                    .with_interop(
-                        self.args.interop_http.clone(),
-                        self.args.interop_min_responses,
-                        self.args.interop_safety_level,
-                    )
-                    .with_interop_failsafe(self.interop_failsafe.clone()),
-                enforce_tracked_nonce: self.enforce_tracked_nonce,
-            })
-            // Derived attributes must execute before FCU returns. Keep our custom EVM in
-            // both the synchronous validation path and the normal payload service.
-            .payload(DerivedPayloadServiceBuilder::new(BasicPayloadServiceBuilder::new(
-                OpPayloadBuilder::new(compute_pending_block)
-                    .with_builder_config(self.builder_config()),
-            )))
-            .network(OpNetworkBuilder::new(disable_txpool_gossip, !discovery_v4))
-            .consensus(OpConsensusBuilder::default())
+            .consensus(ConduitOpConsensusBuilder::default())
     }
 
     fn add_ons(&self) -> Self::AddOns {
-        let inner = OpAddOnsBuilder::default()
-            .with_sequencer(self.args.sequencer.clone())
-            .with_sequencer_headers(self.args.sequencer_headers.clone())
-            .with_da_config(self.da_config.clone())
-            .with_gas_limit_config(self.gas_limit_config.clone())
-            .with_operator_sdm_opt_in(self.operator_sdm_opt_in.clone())
-            .with_enable_tx_conditional(self.args.enable_tx_conditional)
-            .with_min_suggested_priority_fee(self.args.min_suggested_priority_fee)
-            .with_historical_rpc(self.args.historical_rpc.clone())
-            .with_flashblocks(self.args.flashblocks_url.clone())
-            .with_flashblock_consensus(self.args.flashblock_consensus)
-            .with_retain_forwarded_txs(self.args.retain_forwarded_txs)
-            .build();
-        ConduitOpAddOns { inner, historical_rpc_block: self.historical_rpc_block }
+        ConduitOpAddOns {
+            inner: self.inner.add_ons_builder().build(),
+            historical_rpc_block: self.historical_rpc_block,
+            enable_tx_conditional: self.inner.args.enable_tx_conditional,
+        }
     }
 }
 
-type StandardOpAddOns<N, M = reth_node_builder::rpc::Identity> = OpAddOns<
-    N,
-    OpEthApiBuilder,
-    OpEngineValidatorBuilder,
-    OpEngineApiBuilder<OpEngineValidatorBuilder>,
-    BasicEngineValidatorBuilder<OpEngineValidatorBuilder>,
-    M,
->;
-
-/// Uses upstream add-ons and historical forwarding with an independently configured cutoff.
+/// Upstream's [`OpAddOns`], launched with Conduit's historical RPC cutoff.
 pub struct ConduitOpAddOns<N: FullNodeComponents>
 where
     OpEthApiBuilder: EthApiBuilder<N>,
 {
-    inner: StandardOpAddOns<N>,
+    inner: OpAddOns<N>,
     historical_rpc_block: Option<u64>,
+    /// Mirrors upstream's private `OpAddOns::enable_tx_conditional`, set from the same argument.
+    enable_tx_conditional: bool,
+}
+
+/// RPC methods an OP node does not serve, on any transport.
+///
+/// UPSTREAM-MIRROR(copy): optimism@op-reth/v2.11.0 `reth_optimism_node::node::UNSERVED_RPC_METHODS`
+const UNSERVED_RPC_METHODS: &[&str] = &[
+    "eth_getMultiProof",
+    "eth_getBlockAccessListByBlockHash",
+    "eth_getBlockAccessListByBlockNumber",
+    "eth_getBlockAccessList",
+    "eth_getBlockAccessListRaw",
+    "debug_getRawBlockAccessList",
+];
+
+/// Rejects the RPC cache options that compute EIP-7928 block access lists by re-executing blocks.
+///
+/// UPSTREAM-MIRROR(copy): optimism@op-reth/v2.11.0
+/// `reth_optimism_node::node::ensure_no_computed_bals`
+fn ensure_no_computed_bals(cache: &RpcStateCacheArgs) -> eyre::Result<()> {
+    eyre::ensure!(
+        cache.prewarm_bals.is_none(),
+        "--rpc-cache.prewarm-bals is not supported on OP chains: OP blocks carry no EIP-7928 block access lists"
+    );
+    eyre::ensure!(
+        !cache.cache_computed_bals,
+        "--rpc-cache.cache-computed-bals is not supported on OP chains: OP blocks carry no EIP-7928 block access lists"
+    );
+    Ok(())
+}
+
+/// Removes [`UNSERVED_RPC_METHODS`] from the http/ws/ipc modules and from the auth module.
+///
+/// UPSTREAM-MIRROR(copy): optimism@op-reth/v2.11.0
+/// `reth_optimism_node::node::remove_unserved_rpc_methods`
+fn remove_unserved_rpc_methods(modules: &mut TransportRpcModules, auth_module: &mut AuthRpcModule) {
+    for &method in UNSERVED_RPC_METHODS {
+        modules.remove_method_from_configured(method);
+        auth_module.remove_auth_method(method);
+    }
 }
 
 impl<N> NodeAddOns<N> for ConduitOpAddOns<N>
 where
-    N: FullNodeComponents<Types: NodeTypes<ChainSpec = ConduitOpChainSpec>>,
+    N: FullNodeComponents<
+            Types: OpNodeTypes,
+            Evm: ConfigurePostExecEvm<
+                Primitives = OpPrimitives,
+                NextBlockEnvCtx = OpNextBlockEnvAttributes,
+            >,
+            Pool: TransactionPool<Transaction: OpPooledTx<Consensus = OpTransactionSigned>>,
+        >,
     OpEthApiBuilder: EthApiBuilder<N>,
-    StandardOpAddOns<N>: NodeAddOns<N>,
-    StandardOpAddOns<N, HistoricalRpc<N::Provider>>:
-        NodeAddOns<N, Handle = <StandardOpAddOns<N> as NodeAddOns<N>>::Handle>,
+    BasicEngineValidatorBuilder<OpEngineValidatorBuilder>: EngineValidatorBuilder<N>,
 {
-    type Handle = <StandardOpAddOns<N> as NodeAddOns<N>>::Handle;
+    type Handle = RpcHandle<N, <OpEthApiBuilder as EthApiBuilder<N>>::EthApi>;
 
-    async fn launch_add_ons(mut self, ctx: AddOnsContext<'_, N>) -> eyre::Result<Self::Handle> {
-        // Genesis alone does not require or enable an endpoint; an explicit CLI cutoff does.
-        let cutoff = self.historical_rpc_block.or(ctx
-            .config
-            .chain
-            .migration_block
-            .filter(|_| self.inner.historical_rpc.is_some()));
-        if let Some(block) = cutoff {
-            // Remove the URL so upstream does not also install its Bedrock-derived layer.
-            let endpoint = self.inner.historical_rpc.take().ok_or_else(|| {
-                eyre::eyre!("--rollup.historicalrpc.block requires --rollup.historicalrpc")
-            })?;
-            let client = HistoricalRpcClient::new(&endpoint)?;
-            let layer = HistoricalRpc::new(ctx.node.provider().clone(), client, block);
-            return self.inner.with_rpc_middleware(layer).launch_add_ons(ctx).await;
-        }
-        self.inner.launch_add_ons(ctx).await
+    /// UPSTREAM-MIRROR(copy): optimism@op-reth/v2.11.0
+    /// `<reth_optimism_node::node::OpAddOns as NodeAddOns>::launch_add_ons`
+    ///
+    /// Upstream no longer lets a node replace the historical RPC middleware it installs. The one
+    /// divergence: the historical RPC cutoff is `--rollup.historicalrpc.block`, else genesis
+    /// `conduit.migrationBlock`, else Bedrock (upstream's only choice). `eth_capabilities` still
+    /// reports Bedrock as the oldest block, as upstream does. Diff against upstream on every
+    /// op-reth bump.
+    async fn launch_add_ons(self, ctx: AddOnsContext<'_, N>) -> eyre::Result<Self::Handle> {
+        ensure_no_computed_bals(&ctx.config.rpc.rpc_state_cache)?;
+
+        let Self { inner, historical_rpc_block, enable_tx_conditional } = self;
+        let OpAddOns {
+            rpc_add_ons,
+            da_config,
+            gas_limit_config,
+            operator_sdm_opt_in,
+            sequencer_url,
+            sequencer_headers,
+            historical_rpc,
+            ..
+        } = inner;
+        // Publish gas and fee metrics for the canonical head.
+        ctx.node.task_executor().spawn_critical_task(
+            "op chain head metrics",
+            maintain_chain_head_metrics(ctx.node.provider().canonical_state_stream()),
+        );
+
+        let eth_config =
+            EthConfigHandler::new(ctx.node.provider().clone(), ctx.node.evm_config().clone());
+
+        let bedrock_block = ctx
+            .node
+            .provider()
+            .chain_spec()
+            .op_fork_activation(OpHardfork::Bedrock)
+            .block_number()
+            .unwrap_or_default();
+
+        // Conduit: an explicit CLI cutoff requires an endpoint; a genesis cutoff only applies
+        // when one is configured. An explicit cutoff installs the layer even at 0, so unknown
+        // transaction hashes are still looked up in history; upstream's Bedrock default does not.
+        let conduit_spec = ConduitOpChainSpec::new(ctx.node.provider().chain_spec())?;
+        let explicit_cutoff = match (historical_rpc_block, &historical_rpc) {
+            (Some(_), None) => {
+                eyre::bail!("--rollup.historicalrpc.block requires --rollup.historicalrpc");
+            }
+            (Some(block), Some(_)) => Some(block),
+            (None, _) => conduit_spec.migration_block,
+        };
+        let cutoff = explicit_cutoff.unwrap_or(bedrock_block);
+
+        let maybe_historical_rpc = match historical_rpc {
+            Some(historical_rpc) if explicit_cutoff.is_some() || cutoff > 0 => {
+                info!(target: "reth::cli", %cutoff, ?historical_rpc, "Using historical RPC endpoint");
+                let provider = ctx.node.provider().clone();
+                let client = HistoricalRpcClient::new(&historical_rpc)?;
+                Some(HistoricalRpc::new(provider, client, cutoff))
+            }
+            _ => None,
+        };
+
+        let rpc_add_ons = rpc_add_ons.option_layer_rpc_middleware(maybe_historical_rpc);
+
+        let builder = reth_optimism_payload_builder::OpPayloadBuilder::new(
+            ctx.node.pool().clone(),
+            ctx.node.provider().clone(),
+            ctx.node.evm_config().clone(),
+        );
+        // install additional OP specific rpc methods
+        let debug_ext = OpDebugWitnessApi::new(
+            ctx.node.provider().clone(),
+            ctx.node.task_executor().clone(),
+            builder,
+            ctx.node.evm_config().clone(),
+        );
+        let miner_ext = OpMinerExtApi::new(da_config, gas_limit_config);
+
+        let sdm_admin_ext =
+            OpSdmAdminApi::new(operator_sdm_opt_in, ctx.node.provider().chain_spec());
+
+        let sequencer_client = if let Some(url) = sequencer_url {
+            Some(SequencerClient::new_with_headers(url, sequencer_headers).await?)
+        } else {
+            None
+        };
+
+        let tx_conditional_ext: OpEthExtApi<N::Pool, N::Provider> = OpEthExtApi::new(
+            sequencer_client,
+            ctx.node.pool().clone(),
+            ctx.node.provider().clone(),
+        );
+
+        rpc_add_ons
+            .launch_add_ons_with(ctx, move |container| {
+                let RpcModuleContainer { modules, auth_module, registry } = container;
+
+                modules.merge_if_module_configured(RethRpcModule::Eth, eth_config.into_rpc())?;
+                // replaces upstream's `eth_capabilities`
+                modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Eth,
+                    OpEthCapabilities::new(registry.eth_api().clone(), bedrock_block).into_rpc(),
+                )?;
+
+                debug!(target: "reth::cli", "Installing debug payload witness rpc endpoint");
+                modules.merge_if_module_configured(
+                    RethRpcModule::Debug,
+                    DebugExecutionWitnessApiServer::into_rpc(debug_ext.clone()),
+                )?;
+                modules.merge_if_module_configured(
+                    RethRpcModule::Debug,
+                    OpDebugPostExecApiServer::into_rpc(debug_ext.clone()),
+                )?;
+
+                // extend the miner namespace if configured in the regular http server
+                modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Miner,
+                    miner_ext.clone().into_rpc(),
+                )?;
+
+                // install the miner extension in the authenticated if configured
+                if modules.module_config().contains_any(&RethRpcModule::Miner) {
+                    debug!(target: "reth::cli", "Installing miner DA rpc endpoint");
+                    auth_module.merge_auth_methods(miner_ext.into_rpc())?;
+                }
+
+                modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Admin,
+                    sdm_admin_ext.clone().into_rpc(),
+                )?;
+                if modules.module_config().contains_any(&RethRpcModule::Admin) {
+                    debug!(target: "reth::cli", "Installing admin SDM opt-in rpc endpoint");
+                    auth_module.merge_auth_methods(sdm_admin_ext.into_rpc())?;
+                }
+
+                // install the debug namespace in the authenticated if configured
+                if modules.module_config().contains_any(&RethRpcModule::Debug) {
+                    debug!(target: "reth::cli", "Installing debug rpc endpoint");
+                    auth_module.merge_auth_methods(registry.debug_api().into_rpc())?;
+                }
+
+                if enable_tx_conditional {
+                    // extend the eth namespace if configured in the regular http server
+                    modules.merge_if_module_configured(
+                        RethRpcModule::Eth,
+                        tx_conditional_ext.into_rpc(),
+                    )?;
+                }
+
+                // Runs before the `extend_rpc_modules` hooks, so a method an override there
+                // re-declares — see `reth_optimism_rpc::eth::proofs::EthApiOverride` — is put
+                // back and stays served.
+                remove_unserved_rpc_methods(modules, auth_module);
+
+                Ok(())
+            })
+            .await
     }
 }
 
-impl<N: FullNodeComponents> RethRpcAddOns<N> for ConduitOpAddOns<N>
+impl<N> RethRpcAddOns<N> for ConduitOpAddOns<N>
 where
+    N: FullNodeComponents,
     OpEthApiBuilder: EthApiBuilder<N>,
-    StandardOpAddOns<N>: RethRpcAddOns<N>,
-    Self: NodeAddOns<N, Handle = <StandardOpAddOns<N> as NodeAddOns<N>>::Handle>,
+    OpAddOns<N>: RethRpcAddOns<N, EthApi = <OpEthApiBuilder as EthApiBuilder<N>>::EthApi>,
+    Self: NodeAddOns<N, Handle = RpcHandle<N, <OpEthApiBuilder as EthApiBuilder<N>>::EthApi>>,
 {
-    type EthApi = <StandardOpAddOns<N> as RethRpcAddOns<N>>::EthApi;
+    type EthApi = <OpEthApiBuilder as EthApiBuilder<N>>::EthApi;
 
     fn hooks_mut(&mut self) -> &mut RpcHooks<N, Self::EthApi> {
         self.inner.hooks_mut()
@@ -247,9 +372,9 @@ where
 impl<N: FullNodeComponents> EngineValidatorAddOn<N> for ConduitOpAddOns<N>
 where
     OpEthApiBuilder: EthApiBuilder<N>,
-    StandardOpAddOns<N>: EngineValidatorAddOn<N>,
+    OpAddOns<N>: EngineValidatorAddOn<N>,
 {
-    type ValidatorBuilder = <StandardOpAddOns<N> as EngineValidatorAddOn<N>>::ValidatorBuilder;
+    type ValidatorBuilder = <OpAddOns<N> as EngineValidatorAddOn<N>>::ValidatorBuilder;
 
     fn engine_validator_builder(&self) -> Self::ValidatorBuilder {
         self.inner.engine_validator_builder()
@@ -318,7 +443,7 @@ mod tests {
             source_hash: B256::with_last_byte(2),
             from: Address::repeat_byte(0x42),
             to: TxKind::Call(Address::repeat_byte(0x43)),
-            mint: u128::MAX,
+            mint: U256::from(u128::MAX),
             value: U256::from(1_000_000_000_000_000_000u128),
             gas_limit: 50_000,
             is_system_transaction: false,
@@ -367,7 +492,7 @@ mod tests {
             };
             let decoded = attrs.decoded_transactions().next().unwrap();
             assert_eq!(decoded.is_ok(), valid, "attributes: {bytes}");
-            let built = OpPayloadBuilderAttributes::<Tx>::try_new(B256::ZERO, attrs, 3);
+            let built = OpPayloadBuilderAttributes::try_new(B256::ZERO, attrs, 3);
             assert_eq!(built.is_ok(), valid, "builder: {bytes}");
 
             let mut flashblock = OpFlashblockPayload::default();

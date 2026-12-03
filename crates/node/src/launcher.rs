@@ -1,15 +1,13 @@
 //! Node launcher: wires the proof-history ExEx/RPC overrides and the flashblocks
 //! pending-state RPC overrides onto the Conduit OP-Reth node.
 
-// Keep this close to `reth_optimism_node::proof_history` from the pinned upstream op-reth tag.
-// Upstream's launcher is concrete over `OpChainSpec`/`OpNode`, so Conduit needs this local adapter
-// to preserve `ConduitOpChainSpec` and `ConduitOpNode` while reusing the same proof-history wiring.
+// Keep this close to `reth_optimism_node::launch_node` from the pinned upstream op-reth tag.
+// Upstream's launcher is concrete over `OpNode`, so Conduit needs this local adapter to launch
+// `ConduitOpNode` while reusing the same proof-history wiring.
 
 use crate::{
-    call_bundle::BoundedCallBundle,
     chainspec::ConduitOpChainSpec,
     flashblocks_state::{FlashblocksCallApiServer, FlashblocksCallExt, PendingFlashblockState},
-    get_proof_cap::{CappedGetProof, CappedGetProofApiServer, CappedHistoricalGetProof},
     hardforks::{ConduitOpHardfork, ConduitOpHardforks},
     node::ConduitOpNode,
     slipstream::SlipstreamProxy,
@@ -21,15 +19,16 @@ use jsonrpsee::types::ErrorObject;
 use reth_db::DatabaseEnv;
 use reth_db_api::database_metrics::DatabaseMetrics;
 use reth_node_builder::{FullNodeComponents, NodeBuilder, WithLaunchContext, rpc::RpcContext};
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_exex::OpProofsExEx;
 use reth_optimism_node::args::RollupArgs;
 use reth_optimism_rpc::{
     SequencerClient,
     debug::{DebugApiExt, DebugApiOverrideServer},
-    eth::proofs::EthApiExt,
+    eth::proofs::{EthApiExt, EthApiOverrideServer},
 };
 use reth_optimism_trie::{OpProofsStorage, OpProofsStore, db::MdbxProofsStorage};
-use reth_rpc_eth_api::{EthApiTypes, EthCallBundleApiServer, helpers::FullEthApi};
+use reth_rpc_eth_api::{EthApiTypes, helpers::FullEthApi};
 use reth_rpc_server_types::RethRpcModule;
 use reth_tasks::TaskExecutor;
 use std::{sync::Arc, time::Duration};
@@ -39,24 +38,24 @@ use tracing::{info, warn};
 /// Launches a Conduit OP-Reth node, optionally installing the proof-history ExEx and RPC
 /// overrides.
 pub async fn launch_node(
-    builder: WithLaunchContext<NodeBuilder<DatabaseEnv, ConduitOpChainSpec>>,
+    builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
     args: RollupArgs,
     slipstream_enabled: bool,
     historical_rpc_block: Option<u64>,
-    enforce_tracked_nonce: bool,
 ) -> eyre::Result<(), ErrReport> {
     validate_slipstream_config(&args, slipstream_enabled)?;
     let config = builder.config();
+    let conduit_spec = ConduitOpChainSpec::new(config.chain.clone())?;
     eyre::ensure!(
         config.engine.num_state_masking_blocks() == 0,
         "--engine.num-state-masking-blocks must be 0 on op-reth: state masking is not supported"
     );
     if let Some(max_initcode_size) =
-        config.chain.evm_limits_fork0.and_then(|limits| limits.max_initcode_size) &&
+        conduit_spec.evm_limits_fork0.and_then(|limits| limits.max_initcode_size) &&
         max_initcode_size >= config.txpool.max_tx_input_bytes
     {
         let max_tx_input_bytes = config.txpool.max_tx_input_bytes;
-        let activation = config.chain.conduit_op_fork_activation(ConduitOpHardfork::EvmLimitsFork0);
+        let activation = conduit_spec.conduit_op_fork_activation(ConduitOpHardfork::EvmLimitsFork0);
         warn!(
             target: "reth::cli",
             max_initcode_size,
@@ -70,18 +69,12 @@ pub async fn launch_node(
         let flashblocks_enabled = args.flashblocks_url.is_some();
         let mut node = ConduitOpNode::new(args);
         node.historical_rpc_block = historical_rpc_block;
-        node.enforce_tracked_nonce = enforce_tracked_nonce;
         let handle = builder
             .node(node)
             .extend_rpc_modules(move |mut ctx| {
                 let sequencer_client = ctx.registry.eth_api().sequencer_client().cloned();
                 install_flashblocks_call_overrides(&mut ctx, flashblocks_enabled)?;
                 install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client)?;
-                install_call_bundle_bounds(&mut ctx)?;
-                let get_proof = CappedGetProof(ctx.registry.eth_api().clone()).into_rpc();
-                ctx.modules
-                    .add_or_replace_if_module_configured(RethRpcModule::Eth, get_proof.clone())?;
-                ctx.auth_module.replace_auth_methods(get_proof)?;
                 Ok(())
             })
             .launch_with_debug_capabilities()
@@ -105,25 +98,16 @@ pub async fn launch_node(
             path.display()
         );
     }
-    launch_with_proof_history(
-        builder,
-        args,
-        mdbx,
-        slipstream_enabled,
-        historical_rpc_block,
-        enforce_tracked_nonce,
-    )
-    .await
+    launch_with_proof_history(builder, args, mdbx, slipstream_enabled, historical_rpc_block).await
 }
 
 /// Installs the ExEx, RPC overrides, and metrics hook for proof history, then launches the node.
 async fn launch_with_proof_history<S>(
-    builder: WithLaunchContext<NodeBuilder<DatabaseEnv, ConduitOpChainSpec>>,
+    builder: WithLaunchContext<NodeBuilder<DatabaseEnv, OpChainSpec>>,
     args: RollupArgs,
     mdbx: Arc<S>,
     slipstream_enabled: bool,
     historical_rpc_block: Option<u64>,
-    enforce_tracked_nonce: bool,
 ) -> eyre::Result<(), ErrReport>
 where
     S: OpProofsStore + DatabaseMetrics + Send + Sync + 'static,
@@ -137,7 +121,6 @@ where
     let flashblocks_enabled = args.flashblocks_url.is_some();
     let mut node = ConduitOpNode::new(args);
     node.historical_rpc_block = historical_rpc_block;
-    node.enforce_tracked_nonce = enforce_tracked_nonce;
 
     let handle = builder
         .node(node)
@@ -161,17 +144,10 @@ where
             let sequencer_client = ctx.registry.eth_api().sequencer_client().cloned();
             install_flashblocks_call_overrides(&mut ctx, flashblocks_enabled)?;
             install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client)?;
-            install_call_bundle_bounds(&mut ctx)?;
 
             info!(target: "reth::cli", "Installing proofs-history RPC overrides (eth_getProof, debug_executePayload)");
-            let api_ext = CappedHistoricalGetProof(EthApiExt::new(
-                ctx.registry.eth_api().clone(),
-                storage.clone(),
-            ));
-            let auth_api_ext = CappedHistoricalGetProof(EthApiExt::new(
-                ctx.registry.eth_api().clone(),
-                storage.clone(),
-            ));
+            let api_ext = EthApiExt::new(ctx.registry.eth_api().clone(), storage.clone());
+            let auth_api_ext = EthApiExt::new(ctx.registry.eth_api().clone(), storage.clone());
             let debug_ext = DebugApiExt::new(
                 ctx.node().provider().clone(),
                 ctx.registry.eth_api().clone(),
@@ -223,18 +199,6 @@ where
     // Only replace the methods on transports that serve the `eth` namespace.
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, ext.into_rpc())?;
     info!(target: "reth::cli", "Flashblocks pending-state RPC overrides installed");
-    Ok(())
-}
-
-/// Replaces reth's `eth_callBundle` with [`BoundedCallBundle`] on transports that serve `eth`.
-fn install_call_bundle_bounds<N, EthApi>(ctx: &mut RpcContext<'_, N, EthApi>) -> eyre::Result<()>
-where
-    N: FullNodeComponents,
-    EthApi: FullEthApi + Clone + Send + Sync + 'static,
-    ErrorObject<'static>: From<<EthApi as EthApiTypes>::Error>,
-{
-    let bundle = BoundedCallBundle::new(ctx.registry.eth_api().clone());
-    ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
     Ok(())
 }
 
