@@ -156,14 +156,21 @@ macro_rules! launch_test_node {
 
 pub(crate) use launch_test_node;
 
-/// Advance one block and wait for it to be committed.
+/// Advance one block and wait for it to be committed and seen by the txpool.
 ///
 /// `advance_block()` returns before the pipeline finishes. `wait_block()` polls
 /// until the block header is available, ensuring `provider.latest()` is up to date.
+/// The txpool takes the new head on its own task afterwards, updating its validator's fork
+/// state before it records the block, so wait for that record too: transactions injected next
+/// are then validated under the new block's forks.
 macro_rules! advance {
     ($ctx:expr) => {{
+        use reth_transaction_pool::TransactionPool as _;
         let payload = $ctx.advance_block().await?;
         $ctx.wait_block(payload.block().number, payload.block().hash(), false).await?;
+        while $ctx.inner.pool.block_info().last_seen_block_number < payload.block().number {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         payload
     }};
 }

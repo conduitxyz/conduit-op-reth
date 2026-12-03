@@ -3,12 +3,11 @@
 
 use crate::chainspec::ConduitOpChainSpec;
 use alloy_consensus::BlockHeader;
-use alloy_primitives::B256;
-use reth_chainspec::{EthChainSpec, EthereumHardforks};
+use alloy_eips::eip1559::BaseFeeParams;
+use alloy_primitives::{B64, B256};
+use op_alloy_consensus::{encode_holocene_extra_data, encode_jovian_extra_data};
+use reth_chainspec::EthChainSpec;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
-use reth_consensus_common::validation::{
-    validate_against_parent_hash_number, validate_against_parent_timestamp,
-};
 use reth_node_builder::{
     BuilderContext, NodeTypes, components::ConsensusBuilder, node::FullNodeTypes,
 };
@@ -16,7 +15,7 @@ use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_consensus::OpBeaconConsensus;
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_primitives::{OpBlock, OpBlockBody, OpPrimitives, OpReceipt};
-use reth_primitives_traits::{GotExpected, RecoveredBlock, SealedBlock, SealedHeader};
+use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
 use reth_provider::BlockExecutionResult;
 use std::sync::Arc;
 
@@ -25,8 +24,9 @@ use std::sync::Arc;
 ///
 /// That block's parent is the imported last legacy block, whose `extraData` is not an OP
 /// encoding, so upstream derives no base fee for its child and rejects it with
-/// [`ConsensusError::BaseFeeMissing`]. Every other check, and every other block, goes to
-/// upstream unchanged.
+/// [`ConsensusError::BaseFeeMissing`]. For that block only, upstream validates it against a
+/// stand-in parent from which it derives the configured base fee; every check, and every other
+/// block, is upstream's own.
 #[derive(Debug, Clone)]
 pub struct ConduitOpConsensus {
     inner: OpBeaconConsensus,
@@ -39,62 +39,38 @@ impl ConduitOpConsensus {
         Self { inner: OpBeaconConsensus::new(chain_spec.inner.clone()), chain_spec }
     }
 
-    /// Upstream's checks of `header` against the last legacy block `parent`, with the configured
-    /// `base_fee` as the expected base fee.
+    /// `parent` with its base fee inputs replaced so that upstream derives `base_fee` for a child
+    /// at `child_timestamp`, keeping its hash, number, timestamp and gas limit.
     ///
-    /// UPSTREAM-MIRROR(copy): optimism@op-reth/v2.11.0
-    /// `reth_optimism_consensus::OpBeaconConsensus::validate_header_against_parent`
-    ///
-    /// Only the expected base fee differs. Re-check on every op-reth bump.
-    fn validate_header_against_legacy_parent(
+    /// The replacement parent used exactly its gas target (with no blob gas, which Jovian counts as
+    /// usage), so EIP-1559 leaves its base fee unchanged. From Holocene the parameters come from
+    /// `extraData`, so it is re-encoded with an elasticity of 1 (and a Jovian minimum base fee
+    /// of 0); before Holocene they come from the chain spec. If upstream ever derives the base
+    /// fee differently, it expects another value and rejects the block, so this fails closed.
+    fn parent_deriving_base_fee(
         &self,
-        header: &SealedHeader,
         parent: &SealedHeader,
         base_fee: u64,
-    ) -> Result<(), ConsensusError> {
-        let spec = &self.chain_spec;
-        validate_against_parent_hash_number(header.header(), parent)?;
-
-        if spec.is_bedrock_active_at_block(header.number()) {
-            validate_against_parent_timestamp(header.header(), parent.header())?;
-        }
-
-        // Upstream's `validate_against_parent_eip1559_base_fee`, with the configured base fee.
-        // The first OP block of a migrated chain is never London's activation block.
-        if spec.is_london_active_at_block(header.number()) {
-            let got = header.base_fee_per_gas().ok_or(ConsensusError::BaseFeeMissing)?;
-            if got != base_fee {
-                return Err(ConsensusError::BaseFeeDiff(GotExpected { expected: base_fee, got }));
+        child_timestamp: u64,
+    ) -> SealedHeader {
+        let spec = &self.chain_spec.inner;
+        let mut header = parent.header().clone();
+        let params = if spec.is_holocene_active_at_timestamp(header.timestamp) {
+            let params = BaseFeeParams::new(1, 1);
+            header.extra_data = if spec.is_jovian_active_at_timestamp(header.timestamp) {
+                encode_jovian_extra_data(B64::ZERO, params, 0)
+            } else {
+                encode_holocene_extra_data(B64::ZERO, params)
             }
-        }
-
-        // Ensure that the blob gas fields for this block are correctly set.
-        // In the op-stack, the excess blob gas is always 0 for all blocks after ecotone.
-        // The blob gas used and the excess blob gas should both be set after ecotone.
-        // After Jovian, the blob gas used contains the current DA footprint.
-        if spec.is_ecotone_active_at_timestamp(header.timestamp()) {
-            let blob_gas_used = header.blob_gas_used().ok_or(ConsensusError::BlobGasUsedMissing)?;
-
-            // Before Jovian and after ecotone, the blob gas used should be 0.
-            if !spec.is_jovian_active_at_timestamp(header.timestamp()) && blob_gas_used != 0 {
-                return Err(ConsensusError::BlobGasUsedDiff(GotExpected {
-                    got: blob_gas_used,
-                    expected: 0,
-                }));
-            }
-
-            let excess_blob_gas =
-                header.excess_blob_gas().ok_or(ConsensusError::ExcessBlobGasMissing)?;
-            if excess_blob_gas != 0 {
-                return Err(ConsensusError::ExcessBlobGasDiff {
-                    diff: GotExpected { got: excess_blob_gas, expected: 0 },
-                    parent_excess_blob_gas: parent.excess_blob_gas().unwrap_or(0),
-                    parent_blob_gas_used: parent.blob_gas_used().unwrap_or(0),
-                });
-            }
-        }
-
-        Ok(())
+            .expect("base fee params of 1 fit the extraData encoding");
+            params
+        } else {
+            spec.base_fee_params_at_timestamp(child_timestamp)
+        };
+        header.base_fee_per_gas = Some(base_fee);
+        header.gas_used = header.gas_limit / params.elasticity_multiplier as u64;
+        header.blob_gas_used = header.blob_gas_used.map(|_| 0);
+        SealedHeader::new(header, parent.hash())
     }
 }
 
@@ -112,7 +88,8 @@ impl HeaderValidator for ConduitOpConsensus {
         if self.chain_spec.inner.next_block_base_fee(parent.header(), header.timestamp()).is_none() &&
             let Some(base_fee) = self.chain_spec.legacy_migration_base_fee(parent.header())
         {
-            return self.validate_header_against_legacy_parent(header, parent, base_fee);
+            let parent = self.parent_deriving_base_fee(parent, base_fee, header.timestamp());
+            return self.inner.validate_header_against_parent(header, &parent);
         }
         self.inner.validate_header_against_parent(header, parent)
     }
@@ -210,7 +187,15 @@ mod tests {
 
     /// The saigon genesis with `legacyMigration` set as given.
     fn saigon(migration: Option<(u64, u64)>) -> Arc<ConduitOpChainSpec> {
+        saigon_without(&[], migration)
+    }
+
+    /// [`saigon`] with the given fork times removed from its config.
+    fn saigon_without(forks: &[&str], migration: Option<(u64, u64)>) -> Arc<ConduitOpChainSpec> {
         let mut genesis: serde_json::Value = serde_json::from_str(SAIGON_GENESIS).unwrap();
+        for fork in forks {
+            genesis["config"].as_object_mut().unwrap().remove(*fork);
+        }
         let conduit = genesis["config"]["conduit"].as_object_mut().unwrap();
         if let Some((last_legacy_block, first_block_base_fee)) = migration {
             conduit.insert(
@@ -280,6 +265,39 @@ mod tests {
             .validate_header_against_parent(&child, &parent);
         assert!(matches!(upstream, Err(ConsensusError::BaseFeeMissing)), "{upstream:?}");
         validate(spec, &child, &parent).unwrap();
+    }
+
+    /// A nonzero configured base fee is accepted, and only it, whichever base fee rules apply to
+    /// the parent: Jovian and Holocene read them from its `extraData`, earlier forks from the
+    /// chain spec. Before Holocene upstream only lacks a base fee when the parent has none.
+    #[test]
+    fn nonzero_base_fee_accepted_under_each_base_fee_rule() {
+        const BASE_FEE: u64 = 7_000_000_000;
+        let cases: [(&[&str], Option<u64>); 3] = [
+            (&[], Some(PARENT_BASE_FEE)),
+            (&["jovianTime"], Some(PARENT_BASE_FEE)),
+            (&["jovianTime", "isthmusTime", "holoceneTime"], None),
+        ];
+        for (forks, parent_base_fee) in cases {
+            let parent = SealedHeader::seal_slow(Header {
+                base_fee_per_gas: parent_base_fee,
+                ..legacy_parent().unseal()
+            });
+            let spec = saigon_without(forks, Some((LAST_LEGACY_BLOCK, BASE_FEE)));
+            let child = op_child(&parent, BASE_FEE);
+            let upstream = OpBeaconConsensus::new(spec.inner.clone())
+                .validate_header_against_parent(&child, &parent);
+            assert!(
+                matches!(upstream, Err(ConsensusError::BaseFeeMissing)),
+                "without {forks:?}: {upstream:?}"
+            );
+            validate(spec.clone(), &child, &parent)
+                .unwrap_or_else(|e| panic!("without {forks:?}: {e:?}"));
+            for other in [BASE_FEE - 1, BASE_FEE + 1] {
+                let result = validate(spec.clone(), &op_child(&parent, other), &parent);
+                assert_base_fee_diff(result, other, BASE_FEE);
+            }
+        }
     }
 
     #[test]
