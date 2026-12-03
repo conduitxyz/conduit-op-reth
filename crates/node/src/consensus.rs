@@ -68,7 +68,9 @@ impl ConduitOpConsensus {
             spec.base_fee_params_at_timestamp(child_timestamp)
         };
         header.base_fee_per_gas = Some(base_fee);
-        header.gas_used = header.gas_limit / params.elasticity_multiplier as u64;
+        // An elasticity of 0 leaves the base fee unchanged whatever the usage, as in alloy.
+        header.gas_used =
+            header.gas_limit.checked_div(params.elasticity_multiplier as u64).unwrap_or(0);
         header.blob_gas_used = header.blob_gas_used.map(|_| 0);
         SealedHeader::new(header, parent.hash())
     }
@@ -186,15 +188,16 @@ mod tests {
 
     /// The saigon genesis with `legacyMigration` set as given.
     fn saigon(migration: Option<(u64, u64)>) -> Arc<ConduitOpChainSpec> {
-        saigon_without(&[], migration)
+        saigon_with(|_| {}, migration)
     }
 
-    /// [`saigon`] with the given fork times removed from its config.
-    fn saigon_without(forks: &[&str], migration: Option<(u64, u64)>) -> Arc<ConduitOpChainSpec> {
+    /// [`saigon`] with `edit` applied to its config.
+    fn saigon_with(
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+        migration: Option<(u64, u64)>,
+    ) -> Arc<ConduitOpChainSpec> {
         let mut genesis: serde_json::Value = serde_json::from_str(SAIGON_GENESIS).unwrap();
-        for fork in forks {
-            genesis["config"].as_object_mut().unwrap().remove(*fork);
-        }
+        edit(genesis["config"].as_object_mut().unwrap());
         let conduit = genesis["config"]["conduit"].as_object_mut().unwrap();
         if let Some((last_legacy_block, first_block_base_fee)) = migration {
             conduit.insert(
@@ -207,6 +210,17 @@ mod tests {
         }
         let spec = ConduitOpChainSpecParser::parse(&genesis.to_string()).unwrap();
         Arc::new(ConduitOpChainSpec::new(spec).unwrap())
+    }
+
+    /// Removes the given fork times from a config.
+    fn without(
+        forks: &'static [&'static str],
+    ) -> impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) {
+        move |config| {
+            for fork in forks {
+                config.remove(*fork);
+            }
+        }
     }
 
     fn legacy_parent() -> SealedHeader {
@@ -268,21 +282,24 @@ mod tests {
 
     /// A nonzero configured base fee is accepted, and only it, whichever base fee rules apply to
     /// the parent: Jovian and Holocene read them from its `extraData`, earlier forks from the
-    /// chain spec. Before Holocene upstream only lacks a base fee when the parent has none.
+    /// chain spec. Before Holocene upstream only lacks a base fee when the parent has none. Jovian
+    /// counts blob gas as usage, so a parent with blob gas must not move the derived base fee.
     #[test]
     fn nonzero_base_fee_accepted_under_each_base_fee_rule() {
         const BASE_FEE: u64 = 7_000_000_000;
-        let cases: [(&[&str], Option<u64>); 3] = [
-            (&[], Some(PARENT_BASE_FEE)),
-            (&["jovianTime"], Some(PARENT_BASE_FEE)),
-            (&["jovianTime", "isthmusTime", "holoceneTime"], None),
+        let cases: [(&'static [&'static str], Option<u64>, Option<u64>); 4] = [
+            (&[], Some(PARENT_BASE_FEE), None),
+            (&[], Some(PARENT_BASE_FEE), Some(PARENT_GAS_LIMIT * 10)),
+            (&["jovianTime"], Some(PARENT_BASE_FEE), None),
+            (&["jovianTime", "isthmusTime", "holoceneTime"], None, None),
         ];
-        for (forks, parent_base_fee) in cases {
+        for (forks, parent_base_fee, blob_gas_used) in cases {
             let parent = SealedHeader::seal_slow(Header {
                 base_fee_per_gas: parent_base_fee,
+                blob_gas_used,
                 ..legacy_parent().unseal()
             });
-            let spec = saigon_without(forks, Some((LAST_LEGACY_BLOCK, BASE_FEE)));
+            let spec = saigon_with(without(forks), Some((LAST_LEGACY_BLOCK, BASE_FEE)));
             let child = op_child(&parent, BASE_FEE);
             let upstream = OpBeaconConsensus::new(spec.inner.clone())
                 .validate_header_against_parent(&child, &parent);
@@ -297,6 +314,26 @@ mod tests {
                 assert_base_fee_diff(result, other, BASE_FEE);
             }
         }
+    }
+
+    /// When London activates at the first OP block, upstream requires the initial base fee there,
+    /// so the configured base fee does not apply: the builder and consensus agree on it.
+    #[test]
+    fn london_activation_block_keeps_initial_base_fee() {
+        let spec = saigon_with(
+            |config| {
+                without(&["jovianTime", "isthmusTime", "holoceneTime"])(config);
+                config.insert("londonBlock".into(), serde_json::json!(LAST_LEGACY_BLOCK + 1));
+            },
+            Some((LAST_LEGACY_BLOCK, 7_000_000_000)),
+        );
+        let parent =
+            SealedHeader::seal_slow(Header { base_fee_per_gas: None, ..legacy_parent().unseal() });
+        assert_eq!(spec.legacy_migration_base_fee(&parent, parent.timestamp + 1), None);
+        let initial = alloy_eips::eip1559::INITIAL_BASE_FEE;
+        validate(spec.clone(), &op_child(&parent, initial), &parent).unwrap();
+        let result = validate(spec, &op_child(&parent, 7_000_000_000), &parent);
+        assert_base_fee_diff(result, 7_000_000_000, initial);
     }
 
     #[test]

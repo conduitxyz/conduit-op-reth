@@ -116,10 +116,12 @@ impl ConduitOpChainSpec {
     /// last legacy block of a migrated chain was never an OP block, so
     /// [`OpChainSpec::next_block_base_fee`] yields no base fee for its child. Returns the
     /// configured base fee only in that case and only for the configured parent; everywhere else
-    /// the upstream base fee applies.
+    /// the upstream base fee applies. A London activation block always gets the initial base fee,
+    /// so the configured one never applies to it.
     pub fn legacy_migration_base_fee(&self, parent: &Header, target_timestamp: u64) -> Option<u64> {
         let migration = self.legacy_migration?;
         (migration.last_legacy_block == parent.number &&
+            !self.inner.fork(EthereumHardfork::London).transitions_at_block(parent.number + 1) &&
             self.inner.next_block_base_fee(parent, target_timestamp).is_none())
         .then_some(migration.first_block_base_fee)
     }
