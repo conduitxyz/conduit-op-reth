@@ -168,9 +168,13 @@ macro_rules! advance {
         use reth_transaction_pool::TransactionPool as _;
         let payload = $ctx.advance_block().await?;
         $ctx.wait_block(payload.block().number, payload.block().hash(), false).await?;
-        while $ctx.inner.pool.block_info().last_seen_block_number < payload.block().number {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        let number = payload.block().number;
+        let pool = $ctx.inner.pool.clone();
+        reth_e2e_test_utils::wait::poll_until(format!("txpool to see block {number}"), || {
+            let pool = pool.clone();
+            async move { Ok((pool.block_info().last_seen_block_number >= number).then_some(())) }
+        })
+        .await?;
         payload
     }};
 }
