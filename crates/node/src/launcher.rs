@@ -113,6 +113,7 @@ where
 
     let proofs_history_window = node.args().proofs_history_window.window;
     let proofs_history_verification_interval = node.args().proofs_history_verification_interval;
+    let proofs_history_prefetch_threads = node.args().proofs_history_prefetch_threads as usize;
     let flashblocks_enabled = node.args().flashblocks_url.is_some();
 
     let handle = builder
@@ -129,6 +130,7 @@ where
             Ok(OpProofsExEx::builder(exex_context, storage_exec)
                 .with_proofs_history_window(proofs_history_window)
                 .with_verification_interval(proofs_history_verification_interval)
+                .with_prefetch_threads(proofs_history_prefetch_threads)
                 .build()
                 .run()
                 .boxed())
