@@ -9,6 +9,11 @@ rust-version = "1.99"
 publish = false
 license = "Apache-2.0"
 
+[workspace.lints.clippy]
+# jsonrpsee `#[rpc]` server traits go through `async_trait`, which marks each method `#[must_use]`
+# on a boxed future that is already `#[must_use]`. op-reth allows it workspace-wide too.
+double_must_use = "allow"
+
 [workspace.dependencies]
 # Internal
 conduit-op-reth-chainspec = { path = "crates/chainspec" }
