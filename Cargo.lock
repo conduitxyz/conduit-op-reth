@@ -2462,6 +2462,7 @@ dependencies = [
  "alloy-op-evm",
  "alloy-primitives",
  "alloy-rpc-types-eth",
+ "alloy-rpc-types-mev",
  "conduit-op-reth-chainspec",
  "conduit-op-reth-rpc-api",
  "eyre",

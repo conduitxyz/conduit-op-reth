@@ -6,6 +6,7 @@
 // `ConduitOpNode` while reusing the same proof-history wiring.
 
 use crate::{
+    call_bundle::BoundedCallBundle,
     chainspec::ConduitOpChainSpec,
     flashblocks_state::{FlashblocksCallApiServer, FlashblocksCallExt, PendingFlashblockState},
     hardforks::{ConduitOpHardfork, ConduitOpHardforks},
@@ -18,6 +19,7 @@ use futures_util::FutureExt;
 use jsonrpsee::types::ErrorObject;
 use reth_db::DatabaseEnv;
 use reth_db_api::database_metrics::DatabaseMetrics;
+use reth_node_api::NodeTypes;
 use reth_node_builder::{FullNodeComponents, NodeBuilder, WithLaunchContext, rpc::RpcContext};
 use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_exex::OpProofsExEx;
@@ -28,12 +30,16 @@ use reth_optimism_rpc::{
     eth::proofs::{EthApiExt, EthApiOverrideServer},
 };
 use reth_optimism_trie::{OpProofsStorage, OpProofsStore, db::MdbxProofsStorage};
-use reth_rpc_eth_api::{EthApiTypes, helpers::FullEthApi};
+use reth_rpc_eth_api::{EthApiTypes, EthCallBundleApiServer, helpers::FullEthApi};
 use reth_rpc_server_types::RethRpcModule;
 use reth_tasks::TaskExecutor;
 use std::{sync::Arc, time::Duration};
 use tokio::time::sleep;
 use tracing::{info, warn};
+
+/// Headroom over the initcode for the rest of a create transaction's encoding: type, chain ID,
+/// nonce, fees, gas limit, value, signature and RLP headers, with room for a short access list.
+const MAX_CREATE_ENVELOPE_BYTES: usize = 1024;
 
 /// Launches a Conduit OP-Reth node, optionally installing the proof-history ExEx and RPC
 /// overrides.
@@ -49,9 +55,12 @@ pub async fn launch_node(
         config.engine.num_state_masking_blocks() == 0,
         "--engine.num-state-masking-blocks must be 0 on op-reth: state masking is not supported"
     );
+    // The pool limit counts the whole encoded transaction: a create carrying the largest
+    // initcode is that plus its envelope (92 bytes for a plain EIP-1559 create).
     if let Some(max_initcode_size) =
         conduit_spec.evm_limits_fork0.and_then(|limits| limits.max_initcode_size) &&
-        max_initcode_size >= config.txpool.max_tx_input_bytes
+        max_initcode_size.saturating_add(MAX_CREATE_ENVELOPE_BYTES) >
+            config.txpool.max_tx_input_bytes
     {
         let max_tx_input_bytes = config.txpool.max_tx_input_bytes;
         let activation = conduit_spec.conduit_op_fork_activation(ConduitOpHardfork::EvmLimitsFork0);
@@ -72,6 +81,7 @@ pub async fn launch_node(
                 let sequencer_client = ctx.registry.eth_api().sequencer_client().cloned();
                 install_flashblocks_call_overrides(&mut ctx, flashblocks_enabled)?;
                 install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client)?;
+                install_call_bundle_bound(&mut ctx)?;
                 Ok(())
             })
             .launch_with_debug_capabilities()
@@ -139,6 +149,7 @@ where
             let sequencer_client = ctx.registry.eth_api().sequencer_client().cloned();
             install_flashblocks_call_overrides(&mut ctx, flashblocks_enabled)?;
             install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client)?;
+            install_call_bundle_bound(&mut ctx)?;
 
             info!(target: "reth::cli", "Installing proofs-history RPC overrides (eth_getProof, debug_executePayload)");
             let api_ext = EthApiExt::new(ctx.registry.eth_api().clone(), storage.clone());
@@ -194,6 +205,18 @@ where
     // Only replace the methods on transports that serve the `eth` namespace.
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, ext.into_rpc())?;
     info!(target: "reth::cli", "Flashblocks pending-state RPC overrides installed");
+    Ok(())
+}
+
+/// Replaces reth's `eth_callBundle` with [`BoundedCallBundle`] on transports that serve `eth`.
+fn install_call_bundle_bound<N, EthApi>(ctx: &mut RpcContext<'_, N, EthApi>) -> eyre::Result<()>
+where
+    N: FullNodeComponents<Types: NodeTypes<ChainSpec = OpChainSpec>>,
+    EthApi: FullEthApi + Clone + Send + Sync + 'static,
+{
+    let call_gas_limit = ctx.registry.eth_api().call_gas_limit();
+    let bundle = BoundedCallBundle::new(ctx.registry.bundle_api(), call_gas_limit);
+    ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
     Ok(())
 }
 
