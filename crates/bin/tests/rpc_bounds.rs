@@ -1,6 +1,7 @@
-//! `eth_callBundle` and `eth_getProof` request bounds (paradigmxyz/reth#28253, #27716), pinned
-//! against the real binary so the launcher's RPC wiring is what's under test, on both the plain
-//! and the proofs-history launch paths.
+//! `eth_callBundle` and `eth_getProof` request bounds (paradigmxyz/reth#28253, #27716, now served
+//! by upstream, plus our `eth_callBundle` transaction-count bound), pinned against the real binary
+//! so the launcher's RPC wiring is what's under test, on both the plain and the proofs-history
+//! launch paths.
 
 use alloy_eips::{BlockNumberOrTag, Encodable2718};
 use alloy_primitives::{Address, B256, TxKind, U256, hex};
@@ -209,7 +210,8 @@ async fn assert_call_bundle_shares_gas_limit(
         }
     };
 
-    // Two transactions can't pay 2 * 21,000 intrinsic gas: rejected before simulating.
+    // Two transactions can't pay 2 * 21,000 intrinsic gas: rejected before any signer is
+    // recovered.
     let err = call(41_999).await.unwrap_err();
     assert_eq!(
         invalid_params(err),
