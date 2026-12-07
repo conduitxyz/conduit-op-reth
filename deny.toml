@@ -16,11 +16,11 @@ ignore = [
   { id = "RUSTSEC-2024-0436", reason = "Compile-time macro used by transitive dependencies; maintained replacements require changes to their manifests" },
   { id = "RUSTSEC-2025-0141", reason = "NippyJar persists headers using bincode 1 encoding; replacement requires storage-format compatibility validation" },
   { id = "RUSTSEC-2026-0173", reason = "Host procedural macro used by aquamarine in Reth; no compatible proc-macro-error2 update exists" },
-  { id = "RUSTSEC-2026-0387", reason = "Retain op-reth v2.8.0 dependency compatibility; revisit with the upstream RustCrypto dependency migration" },
-  { id = "RUSTSEC-2026-0391", reason = "Retain op-reth v2.8.0 dependency compatibility; revisit with the next upstream compression dependency update" },
-  { id = "RUSTSEC-2026-0398", reason = "Retain op-reth v2.8.0 dependency compatibility; revisit with the next upstream compression dependency update" },
-  { id = "RUSTSEC-2026-0403", reason = "Retain op-reth v2.8.0 dependency compatibility; revisit with the next upstream compression dependency update" },
+  { id = "RUSTSEC-2026-0387", reason = "Retain op-reth v2.11.0 dependency compatibility; revisit with the upstream RustCrypto dependency migration" },
   { id = "RUSTSEC-2026-0441", reason = "Unmaintained pin-utils pulled in only by alloy's wasm-only wasmtimer dependency; revisit with the next alloy update" },
+  { id = "RUSTSEC-2026-0542", reason = "Unmaintained humantime pulled in by Reth's config and CLI crates; no maintained compatible release exists" },
+  { id = "RUSTSEC-2026-0543", reason = "Unmaintained chrono pulled in by Reth's ethstats and rolling-file; no maintained compatible release exists" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via Reth's discovery ed25519-dalek) only uses the affected AVX-512 backend on nightly; rust-toolchain.toml pins stable" },
 ]
 
 # https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html

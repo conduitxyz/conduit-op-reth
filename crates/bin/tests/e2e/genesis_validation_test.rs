@@ -44,3 +44,36 @@ async fn test_saigon_genesis_invalid_for_new_payload() -> eyre::Result<()> {
 
     Ok(())
 }
+
+/// With the genesis configured as the last legacy block, block 1 is built with the configured
+/// base fee, which upstream alone cannot derive, and `engine_newPayload` accepts it: the payload
+/// builder and consensus both apply Conduit's legacy migration rule.
+#[tokio::test]
+async fn test_saigon_genesis_as_legacy_parent_valid_for_new_payload() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    const BASE_FEE: u64 = 7_000_000_000;
+    let mut genesis: serde_json::Value = serde_json::from_str(super::BASE_GENESIS)?;
+    genesis["config"]["conduit"]["legacyMigration"] =
+        serde_json::json!({ "lastLegacyBlock": 0, "firstBlockBaseFee": BASE_FEE });
+    let chain_spec = parse_chain_spec(&genesis.to_string());
+
+    let (_tasks_producer, mut producer) = launch_test_node!(chain_spec.clone());
+    let (_tasks_receiver, receiver) = launch_test_node!(chain_spec);
+    let payload = producer.new_payload().await?;
+    assert_eq!(payload.block().base_fee_per_gas, Some(BASE_FEE));
+
+    type Payload = <ConduitOpNode as NodeTypes>::Payload;
+    let status = receiver
+        .inner
+        .add_ons_handle
+        .beacon_engine_handle
+        .new_payload(Payload::block_to_payload(
+            payload.block().clone(),
+            payload.block_access_list().cloned(),
+        ))
+        .await?;
+
+    assert_eq!(status.status, PayloadStatusEnum::Valid, "{status:?}");
+    Ok(())
+}
