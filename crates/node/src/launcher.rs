@@ -17,6 +17,7 @@ use conduit_op_reth_rpc_api::SlipstreamApiServer;
 use eyre::ErrReport;
 use futures_util::FutureExt;
 use jsonrpsee::types::ErrorObject;
+use reth_chainspec::EthChainSpec;
 use reth_db::DatabaseEnv;
 use reth_db_api::database_metrics::DatabaseMetrics;
 use reth_node_api::NodeTypes;
@@ -73,6 +74,8 @@ pub async fn launch_node(
         );
     }
 
+    let chain_id = config.chain.chain_id();
+
     if !node.args().proofs_history {
         let flashblocks_enabled = node.args().flashblocks_url.is_some();
         let handle = builder
@@ -80,7 +83,12 @@ pub async fn launch_node(
             .extend_rpc_modules(move |mut ctx| {
                 let sequencer_client = ctx.registry.eth_api().sequencer_client().cloned();
                 install_flashblocks_call_overrides(&mut ctx, flashblocks_enabled)?;
-                install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client)?;
+                install_slipstream_batch_proxy(
+                    &mut ctx,
+                    slipstream_enabled,
+                    sequencer_client,
+                    chain_id,
+                )?;
                 install_call_bundle_bound(&mut ctx)?;
                 Ok(())
             })
@@ -125,6 +133,7 @@ where
     let proofs_history_verification_interval = node.args().proofs_history_verification_interval;
     let proofs_history_prefetch_threads = node.args().proofs_history_prefetch_threads as usize;
     let flashblocks_enabled = node.args().flashblocks_url.is_some();
+    let chain_id = builder.config().chain.chain_id();
 
     let handle = builder
         .node(node)
@@ -148,7 +157,7 @@ where
         .extend_rpc_modules(move |mut ctx| {
             let sequencer_client = ctx.registry.eth_api().sequencer_client().cloned();
             install_flashblocks_call_overrides(&mut ctx, flashblocks_enabled)?;
-            install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client)?;
+            install_slipstream_batch_proxy(&mut ctx, slipstream_enabled, sequencer_client, chain_id)?;
             install_call_bundle_bound(&mut ctx)?;
 
             info!(target: "reth::cli", "Installing proofs-history RPC overrides (eth_getProof, debug_executePayload)");
@@ -225,6 +234,7 @@ fn install_slipstream_batch_proxy<N, EthApi>(
     ctx: &mut RpcContext<'_, N, EthApi>,
     slipstream_enabled: bool,
     sequencer_client: Option<SequencerClient>,
+    chain_id: u64,
 ) -> eyre::Result<()>
 where
     N: FullNodeComponents,
@@ -242,7 +252,7 @@ where
         endpoint = sequencer_client.endpoint(),
         "Installing Slipstream batch proxy"
     );
-    let proxy = SlipstreamProxy::new(sequencer_client);
+    let proxy = SlipstreamProxy::new(sequencer_client, chain_id);
     ctx.modules.add_or_replace_configured(SlipstreamApiServer::into_rpc(proxy))?;
     Ok(())
 }
