@@ -4,7 +4,7 @@
 ARG FEATURES
 ARG BUILD_PROFILE=maxperf
 
-FROM rust:1.95-trixie AS base
+FROM rust:1.99-trixie AS base
 ARG TARGETPLATFORM
 
 RUN apt-get update \

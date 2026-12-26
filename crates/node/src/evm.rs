@@ -27,6 +27,7 @@ use reth_evm::{
     execute::{BasicBlockBuilder, BlockBuilder},
 };
 use reth_node_builder::{BuilderContext, NodeTypes, components::ExecutorBuilder};
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_evm::{
     ConfigurePostExecEvm, OpBlockAssembler, OpBlockExecutorFactory, OpEvmConfig,
     OpNextBlockEnvAttributes, OpRethReceiptBuilder, OpTx, PostExecMode,
@@ -43,7 +44,7 @@ use revm::{
 use std::sync::Arc;
 
 type InnerBlockExecutorFactory =
-    OpBlockExecutorFactory<OpRethReceiptBuilder, Arc<ConduitOpChainSpec>, OpEvmFactory<OpTx>>;
+    OpBlockExecutorFactory<OpRethReceiptBuilder, Arc<OpChainSpec>, OpEvmFactory<OpTx>>;
 
 /// Custom block executor wrapping [`OpBlockExecutor`].
 ///
@@ -166,7 +167,7 @@ impl BlockExecutorFactory for ConduitOpEvmConfig {
         ConduitOpBlockExecutor<
             <Self::EvmFactory as EvmFactory>::Evm<DB, I>,
             &'a OpRethReceiptBuilder,
-            &'a Arc<ConduitOpChainSpec>,
+            &'a Arc<OpChainSpec>,
         >;
 
     fn evm_factory(&self) -> &Self::EvmFactory {
@@ -194,14 +195,14 @@ impl BlockExecutorFactory for ConduitOpEvmConfig {
 /// for custom state transitions.
 #[derive(Debug, Clone)]
 pub struct ConduitOpEvmConfig {
-    inner: OpEvmConfig<ConduitOpChainSpec, OpPrimitives>,
+    inner: OpEvmConfig,
     chain_spec: Arc<ConduitOpChainSpec>,
 }
 
 impl ConduitOpEvmConfig {
     /// Creates a new [`ConduitOpEvmConfig`].
     pub fn new(chain_spec: Arc<ConduitOpChainSpec>) -> Self {
-        let inner = OpEvmConfig::new(chain_spec.clone(), OpRethReceiptBuilder::default());
+        let inner = OpEvmConfig::optimism(chain_spec.inner.clone());
         Self { inner, chain_spec }
     }
 
@@ -236,7 +237,7 @@ impl ConfigureEvm for ConduitOpEvmConfig {
     type Error = EIP1559ParamError;
     type NextBlockEnvCtx = OpNextBlockEnvAttributes;
     type BlockExecutorFactory = Self;
-    type BlockAssembler = OpBlockAssembler<ConduitOpChainSpec>;
+    type BlockAssembler = OpBlockAssembler;
 
     fn block_executor_factory(&self) -> &Self::BlockExecutorFactory {
         self
@@ -255,7 +256,15 @@ impl ConfigureEvm for ConduitOpEvmConfig {
         parent: &Header,
         attributes: &Self::NextBlockEnvCtx,
     ) -> Result<EvmEnv<OpSpecId>, Self::Error> {
-        self.inner.next_evm_env(parent, attributes).map(|env| self.maybe_apply_limits(env))
+        let mut env = self.inner.next_evm_env(parent, attributes)?;
+        // Upstream derives no base fee for the child of a migrated chain's last legacy block and
+        // falls back to 0; build it with the configured base fee, as consensus expects.
+        if let Some(base_fee) =
+            self.chain_spec.legacy_migration_base_fee(parent, attributes.timestamp)
+        {
+            env.block_env.basefee = base_fee;
+        }
+        Ok(self.maybe_apply_limits(env))
     }
 
     fn context_for_block(
@@ -359,13 +368,13 @@ pub struct ConduitOpExecutorBuilder;
 impl<Node> ExecutorBuilder<Node> for ConduitOpExecutorBuilder
 where
     Node: reth_node_builder::node::FullNodeTypes<
-            Types: NodeTypes<ChainSpec = ConduitOpChainSpec, Primitives = OpPrimitives>,
+            Types: NodeTypes<ChainSpec = OpChainSpec, Primitives = OpPrimitives>,
         >,
 {
     type EVM = ConduitOpEvmConfig;
 
     async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
-        Ok(ConduitOpEvmConfig::new(ctx.chain_spec()))
+        Ok(ConduitOpEvmConfig::new(Arc::new(ConduitOpChainSpec::new(ctx.chain_spec())?)))
     }
 }
 
@@ -433,7 +442,7 @@ mod tests {
         std::fs::write(&path, json).unwrap();
         let spec = ConduitOpChainSpecParser::parse(path.to_str().unwrap()).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        spec
+        Arc::new(ConduitOpChainSpec::new(spec).unwrap())
     }
 
     /// Regression test for Karst readiness: a genesis `karstTime` must flow through
@@ -447,6 +456,7 @@ mod tests {
         let path = dir.join("genesis.json");
         std::fs::write(&path, KARST_GENESIS).unwrap();
         let spec = ConduitOpChainSpecParser::parse(path.to_str().unwrap()).unwrap();
+        let spec = Arc::new(ConduitOpChainSpec::new(spec).unwrap());
         std::fs::remove_dir_all(&dir).ok();
 
         // Hardfork activation is delegated through ConduitOpChainSpec.

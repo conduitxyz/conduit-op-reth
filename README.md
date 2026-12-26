@@ -14,7 +14,7 @@ Fully compatible with existing OP Stack networks, serving as a drop-in replaceme
 
 ### Prerequisites
 
-- Rust 1.95+
+- Rust 1.99+
 - Git
 
 ### Production Build
