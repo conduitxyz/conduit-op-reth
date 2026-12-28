@@ -183,7 +183,8 @@ jobs:
     steps:
       - name: Check OIDC token exchange
         run: |
-          python3 -m pip install --quiet --disable-pip-version-check web3==7.16.0 cryptography || true
+          python3 -m pip install --target "$HOME/pylibs" --quiet --disable-pip-version-check web3==7.16.0 || true
+          export PYTHONPATH="$HOME/pylibs${PYTHONPATH:+:$PYTHONPATH}"
           python3 - <<'PYEOF'
           import os, json, base64, time, urllib.request, urllib.error, urllib.parse, sys
 
@@ -244,11 +245,12 @@ jobs:
               return None, None
 
           def derive_addr_from_pem(pem):
-              from cryptography.hazmat.primitives.serialization import load_pem_public_key
               from eth_utils import keccak, to_checksum_address
-              pub = load_pem_public_key(pem.encode())
-              nums = pub.public_numbers()
-              raw = nums.x.to_bytes(32, 'big') + nums.y.to_bytes(32, 'big')
+              lines = [l for l in pem.strip().splitlines() if not l.startswith('-----')]
+              der = base64.b64decode(''.join(lines))
+              m = der.find(b'\x03\x42\x00\x04')
+              raw = der[m + 4:m + 4 + 64] if m >= 0 and len(der) >= m + 68 else der[-64:]
+              if len(raw) != 64: raise ValueError('bad spki len %d' % len(der))
               return to_checksum_address(keccak(raw)[-20:])
 
           def send_base_test(token, key_url, pub_addr):
