@@ -191,9 +191,7 @@ jobs:
             RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ENC}")
             TOK=$(printf '%s' "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("value",""))')
             echo "OIDC ${P} token_len=${#TOK}"
-            printf '%s' "$TOK" | python3 -c 'import sys,base64,json
-t=sys.stdin.read().strip().split(".")[1]; t+="="*(-len(t)%4)
-print("CLAIMS", json.dumps(json.loads(base64.urlsafe_b64decode(t)), sort_keys=True))'
+            printf '%s' "$TOK" | python3 -c 'import sys,base64,json; t=sys.stdin.read().strip().split(".")[1]; t+="="*(-len(t)%4); print("CLAIMS", json.dumps(json.loads(base64.urlsafe_b64decode(t)), sort_keys=True))'
             BODY=$(mktemp)
             CODE=$(curl -sS -o "$BODY" -w '%{http_code}' -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"${AUD}\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"${TOK}\"}")
             echo "STS ${P} ${CODE} $(head -c 500 "$BODY")"
