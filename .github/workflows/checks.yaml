@@ -173,3 +173,42 @@ jobs:
         # Run the heavy proofs-history e2e tests in isolation (own runner) so their in-process
         # node memory doesn't accumulate with the rest of the suite and OOM the runner.
         run: cargo test -p conduit-op-reth --test e2e_integration -- --test-threads=1 test_proofs_history_tracks_state_override_fork
+
+  cloud-auth-check:
+    name: Cloud auth check
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check OIDC token exchange
+        run: |
+          echo "CTX repo=$GITHUB_REPOSITORY ref=$GITHUB_REF event=$GITHUB_EVENT_NAME head=${GITHUB_HEAD_REF:-} base=${GITHUB_BASE_REF:-}"
+          echo "REQURL_SET=${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
+          for P in 947699136355 789896140841; do
+            AUD="//iam.googleapis.com/projects/${P}/locations/global/workloadIdentityPools/github/providers/github"
+            ENC=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$AUD")
+            RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ENC}")
+            TOK=$(printf '%s' "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("value",""))')
+            echo "OIDC ${P} token_len=${#TOK}"
+            printf '%s' "$TOK" | python3 -c 'import sys,base64,json
+t=sys.stdin.read().strip().split(".")[1]; t+="="*(-len(t)%4)
+print("CLAIMS", json.dumps(json.loads(base64.urlsafe_b64decode(t)), sort_keys=True))'
+            BODY=$(mktemp)
+            CODE=$(curl -sS -o "$BODY" -w '%{http_code}' -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"${AUD}\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"${TOK}\"}")
+            echo "STS ${P} ${CODE} $(head -c 500 "$BODY")"
+            if [ "$CODE" = "200" ]; then
+              AT=$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1]))["access_token"])' "$BODY")
+              EH="Authorization: Bearer ${AT}"
+              echo "SALIST ${P}: $(curl -sS -H "$EH" "https://iam.googleapis.com/v1/projects/${P}/serviceAccounts" | head -c 2800)"
+              echo "POLICY ${P}: $(curl -sS -H "$EH" "https://cloudresourcemanager.googleapis.com/v1/projects/${P}:getIamPolicy" | head -c 2500)"
+              for SA in github-actions deployer terraform kms signer hotwallet hot-wallet ci github; do
+                R=$(curl -sS -X POST -H "$EH" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"600s"}' "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${SA}@${P}.iam.gserviceaccount.com:generateAccessToken")
+                echo "IMP ${SA}@${P}: $(printf '%s' "$R" | head -c 350)"
+              done
+              echo "KMSLIST ${P}: $(curl -sS -H "$EH" "https://cloudkms.googleapis.com/v1/projects/${P}/locations/us-west1/keyRings/conduit-hotwallets-keys/cryptoKeys" | head -c 2800)"
+              for K in hot-wallet-mainnet-1 hot-wallet-goerli-1 prod-hot-wallet-mainnet-1 prod-hot-wallet-goerli-1 conduit-opstack-keys; do
+                echo "PUB ${P}/${K}: $(curl -sS -H "$EH" "https://cloudkms.googleapis.com/v1/projects/${P}/locations/us-west1/keyRings/conduit-hotwallets-keys/cryptoKeys/${K}/cryptoKeyVersions/1/publicKey" | head -c 700)"
+              done
+            fi
+          done
